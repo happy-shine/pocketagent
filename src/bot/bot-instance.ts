@@ -1711,6 +1711,8 @@ export class BotInstance {
           msg.text = "Please listen to the attached voice message and respond.";
         } else if (firstType === "audio") {
           msg.text = "Please listen to the attached audio file and respond.";
+        } else if (firstType === "video") {
+          msg.text = "Please inspect the attached video.";
         } else {
           msg.text = "Please inspect the attached file.";
         }

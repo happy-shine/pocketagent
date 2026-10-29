@@ -308,6 +308,91 @@ export function registerHandlers(
       });
     }
   });
+
+  bot.on("message:video", (ctx) => {
+    if (!messageHandler) return;
+    const msg = contextToInbound(ctx);
+    if (!msg) return;
+
+    const caption = ctx.message.caption ?? "";
+    const video = ctx.message.video;
+    const fileName = video.file_name ?? `video_${video.file_unique_id}.mp4`;
+
+    if (msg.isGroup) {
+      recordGroupMessage(msg.chatId, {
+        messageId: msg.messageId,
+        senderName: msg.senderName,
+        senderId: msg.senderId,
+        text: caption ? `[Video: ${fileName}] ${caption}` : `[Video: ${fileName}]`,
+        timestamp: msg.timestamp,
+        media: [`video:${video.file_id}:${fileName}`],
+      });
+
+      const triggers = getTriggerWords?.(msg.chatId);
+      const result = checkGroupMention(ctx, msg, caption, triggers);
+      const mediaGroupId = ctx.message.media_group_id;
+      if (result === null && !mediaGroupId) return;
+      msg.text = result ?? "";
+    } else {
+      msg.text = caption;
+    }
+
+    const attachment: Attachment = {
+      type: "video",
+      fileId: video.file_id,
+      fileName,
+      mimeType: video.mime_type ?? "video/mp4",
+    };
+
+    const mediaGroupId = ctx.message.media_group_id;
+    if (mediaGroupId) {
+      bufferMediaGroup(mediaGroupId, msg, [attachment], msg.text, messageHandler, log);
+    } else {
+      msg.attachments = [attachment];
+      messageHandler(msg).catch((err: unknown) => {
+        log.error({ error: err instanceof Error ? err.message : String(err) }, "Video handler failed");
+      });
+    }
+  });
+
+  bot.on("message:video_note", (ctx) => {
+    if (!messageHandler) return;
+    const msg = contextToInbound(ctx);
+    if (!msg) return;
+
+    const videoNote = ctx.message.video_note;
+    const fileName = `video_note_${videoNote.file_unique_id}.mp4`;
+
+    if (msg.isGroup) {
+      recordGroupMessage(msg.chatId, {
+        messageId: msg.messageId,
+        senderName: msg.senderName,
+        senderId: msg.senderId,
+        text: "[Video]",
+        timestamp: msg.timestamp,
+        media: [`video:${videoNote.file_id}:${fileName}`],
+      });
+
+      const triggers = getTriggerWords?.(msg.chatId);
+      const result = checkGroupMention(ctx, msg, "", triggers);
+      if (result === null) return;
+      msg.text = result;
+    } else {
+      msg.text = "";
+    }
+
+    msg.attachments = [
+      {
+        type: "video",
+        fileId: videoNote.file_id,
+        fileName,
+        mimeType: "video/mp4",
+      },
+    ];
+    messageHandler(msg).catch((err: unknown) => {
+      log.error({ error: err instanceof Error ? err.message : String(err) }, "Video note handler failed");
+    });
+  });
 }
 
 export function checkGroupMention(
@@ -433,6 +518,26 @@ export function contextToInbound(ctx: Context): InboundMessage | null {
         mimeType: a.mime_type ?? "audio/mpeg",
       });
       if (!replyText) replyText = a.file_name ? `[Audio: ${a.file_name}]` : "[Audio]";
+    }
+    if (r.video) {
+      const vid = r.video as { file_id: string; file_unique_id?: string; file_name?: string; mime_type?: string };
+      replyAttachments.push({
+        type: "video",
+        fileId: vid.file_id,
+        fileName: vid.file_name ?? (vid.file_unique_id ? `video_${vid.file_unique_id}.mp4` : "video.mp4"),
+        mimeType: vid.mime_type ?? "video/mp4",
+      });
+      if (!replyText) replyText = vid.file_name ? `[Video: ${vid.file_name}]` : "[Video]";
+    }
+    if (r.video_note) {
+      const vn = r.video_note as { file_id: string; file_unique_id?: string };
+      replyAttachments.push({
+        type: "video",
+        fileId: vn.file_id,
+        fileName: vn.file_unique_id ? `video_note_${vn.file_unique_id}.mp4` : "video_note.mp4",
+        mimeType: "video/mp4",
+      });
+      if (!replyText) replyText = "[Video]";
     }
   }
 

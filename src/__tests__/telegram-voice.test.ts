@@ -81,6 +81,40 @@ describe("telegram voice & audio handling", () => {
     ]);
   });
 
+  it("contextToInbound correctly parses video reply", () => {
+    const mockCtx = {
+      message: {
+        message_id: 103,
+        date: 1727527625,
+        chat: { id: -1003691068764, type: "supergroup" },
+        from: { id: 1498462969, first_name: "ronronner", last_name: "ruan" },
+        text: "@atri65535_bot 这个",
+        reply_to_message: {
+          message_id: 102,
+          from: { id: 1498462969, first_name: "ronronner", last_name: "ruan" },
+          caption: "萝卜这个锁锁住了怎么打开",
+          video: {
+            file_id: "video_file_789",
+            file_unique_id: "uniq_vid_1",
+            file_name: "lock.mp4",
+            mime_type: "video/mp4",
+          },
+        },
+      },
+    } as unknown as Context;
+
+    const inbound = contextToInbound(mockCtx);
+    expect(inbound?.replyText).toBe("萝卜这个锁锁住了怎么打开");
+    expect(inbound?.replyAttachments).toEqual([
+      {
+        type: "video",
+        fileId: "video_file_789",
+        fileName: "lock.mp4",
+        mimeType: "video/mp4",
+      },
+    ]);
+  });
+
   it("registers message:voice and message:audio handlers and invokes messageHandler", async () => {
     const registeredEvents: Record<string, (ctx: Context) => Promise<void>> = {};
     const mockBot = {
@@ -111,6 +145,8 @@ describe("telegram voice & audio handling", () => {
 
     expect(registeredEvents["message:voice"]).toBeDefined();
     expect(registeredEvents["message:audio"]).toBeDefined();
+    expect(registeredEvents["message:video"]).toBeDefined();
+    expect(registeredEvents["message:video_note"]).toBeDefined();
 
     // Simulate incoming voice message
     const voiceCtx = {
@@ -172,6 +208,46 @@ describe("telegram voice & audio handling", () => {
         fileId: "tg_audio_def",
         fileName: "speech.mp3",
         mimeType: "audio/mpeg",
+      },
+    ]);
+
+    // Simulate incoming group video message with trigger word
+    const videoCtx = {
+      message: {
+        message_id: 203,
+        date: 1727527670,
+        chat: { id: -1003691068764, type: "supergroup" },
+        from: { id: 1498462969, first_name: "ronronner" },
+        caption: "萝卜这个锁锁住了怎么打开",
+        video: {
+          file_id: "tg_video_xyz",
+          file_unique_id: "uniq_vid_777",
+          duration: 8,
+          mime_type: "video/mp4",
+        },
+      },
+      me: { id: 999, username: "atri65535_bot" },
+    } as unknown as Context;
+
+    registerHandlers(
+      mockBot as any,
+      messageHandler,
+      new Map(),
+      mockLogger as any,
+      undefined,
+      () => ["萝卜", "山田"],
+    );
+
+    await registeredEvents["message:video"](videoCtx);
+
+    expect(receivedMsg?.chatId).toBe("-1003691068764");
+    expect(receivedMsg?.text).toBe("萝卜这个锁锁住了怎么打开");
+    expect(receivedMsg?.attachments).toEqual([
+      {
+        type: "video",
+        fileId: "tg_video_xyz",
+        fileName: "video_uniq_vid_777.mp4",
+        mimeType: "video/mp4",
       },
     ]);
   });

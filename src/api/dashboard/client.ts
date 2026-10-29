@@ -1608,6 +1608,8 @@ export function dashboardClient() {
           ${fld(L("数据目录", "Data folder"), inp("gateway.dataDir", { ph: "~/.pocketagent", cls: "code" }), { path: "gateway.dataDir" })}
           ${fld(L("日志级别", "Log level"), selPath("gateway.logLevel", [["debug", "debug"], ["info", "info"], ["warn", "warn"], ["error", "error"]]), { path: "gateway.logLevel" })}
           ${fld(L("日志格式", "Log format"), selPath("gateway.logFormat", [["pretty", "pretty"], ["json", "json"]]), { path: "gateway.logFormat" })}
+          ${fld(L("下载缓存上限", "Downloads cap"), unitInp("gateway.downloadsMaxMb", "MB", { conv: "int", min: 0 }), { path: "gateway.downloadsMaxMb", hint: L("超过后按时间从旧到新清理；0 为不限制。", "Oldest files are pruned when exceeded; 0 disables.") })}
+          ${fld(L("下载缓存保留", "Downloads max age"), unitInp("gateway.downloadsMaxAgeDays", L("天", "days"), { conv: "int", min: 0 }), { path: "gateway.downloadsMaxAgeDays", hint: L("超过天数的下载文件自动清理；0 为不限制。", "Files older than this are pruned; 0 disables.") })}
         </div></div>
         <div class="sec"><div class="sec-h"><h3>${L("定时任务调度器", "Scheduler")}</h3><span class="r">${L("启用", "Enabled")} ${swPath("scheduler.enabled", true)}</span></div><div class="g3">
           ${fld(L("同时运行的任务", "Concurrent runs"), unitInp("scheduler.maxConcurrent", L("个", ""), { conv: "int", min: 1 }), { path: "scheduler.maxConcurrent" })}

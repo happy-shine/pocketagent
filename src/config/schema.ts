@@ -44,6 +44,8 @@ const gatewaySchema = z.object({
   dataDir: z.string().default("~/.pocketagent"),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
   logFormat: z.enum(["pretty", "json"]).default("pretty"),
+  downloadsMaxMb: z.number().nonnegative().default(500),
+  downloadsMaxAgeDays: z.number().nonnegative().default(30),
 });
 
 const claudeEngineSchema = z.object({

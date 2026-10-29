@@ -5,6 +5,7 @@ import { syncSourceSnapshot } from "../source/snapshot.js";
 import { ApiServer, type ApiSessionBinding, type CronApiResult, type JobApiResult } from "../api/server.js";
 import { DEFAULT_SEND_LIMITS } from "../api/send-limiter.js";
 import { BotInstance } from "../bot/bot-instance.js";
+import { pruneDownloadsDir } from "../bot/downloads.js";
 import { setMessageStore } from "../channels/telegram/handlers.js";
 import { loadConfig, resolveBots, resolveDataDir, saveConfig, syncPairingToConfig } from "../config/loader.js";
 import type { GatewayConfig, ResolvedBotConfig } from "../config/types.js";
@@ -279,6 +280,10 @@ export class Gateway {
     this.scheduler.start();
     this.jobManager.start();
     this.startConfigWatcher();
+    pruneDownloadsDir(join(this.dataDir, "downloads"), {
+      maxMb: this.config.gateway.downloadsMaxMb,
+      maxAgeDays: this.config.gateway.downloadsMaxAgeDays,
+    });
     this.log.info("PocketAgent Gateway running successfully");
   }
 
@@ -365,7 +370,7 @@ export class Gateway {
       for (const bc of newBotConfigs) {
         const existing = this.bots.get(bc.botId);
         if (existing) {
-          existing.updateConfig(bc);
+          existing.updateConfig(bc, freshConfig);
           changes.push(`Updated bot "${bc.name}"`);
         } else {
           this.log.info({ bot: bc.name, botId: bc.botId }, "Starting new bot");
@@ -398,6 +403,10 @@ export class Gateway {
       } catch {}
 
       this.config = freshConfig;
+      pruneDownloadsDir(join(this.dataDir, "downloads"), {
+        maxMb: freshConfig.gateway.downloadsMaxMb,
+        maxAgeDays: freshConfig.gateway.downloadsMaxAgeDays,
+      });
       this.scheduler.refresh();
       this.jobManager.refresh();
       this.log.info({ changes }, "Config hot-reloaded successfully");

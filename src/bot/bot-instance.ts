@@ -35,6 +35,7 @@ import type { JobManager } from "../jobs/manager.js";
 import { buildJobCallbackPrompt, describeJobOutcome, formatDuration, jobDuration } from "../jobs/format.js";
 import { isJobActive, type BackgroundJob, type JobCallbackState } from "../jobs/types.js";
 import { buildGroupContext } from "./group-context.js";
+import { pruneDownloadsDir } from "./downloads.js";
 import { decideFollowUp, formatMessageIds, type SteerMailbox } from "../steer/steer.js";
 import { listMemoryFiles, loadMemorySnapshot, type MemoryStoreSnapshot } from "../memory/store.js";
 import { MemoryWriter } from "../memory/writer.js";
@@ -144,6 +145,7 @@ export class BotInstance {
   private steerMailbox?: SteerMailbox;
   // Background memory upkeep: recall by alias, review of finished turns, daily consolidation
   private memoryAuto?: MemoryAutopilot;
+  private gatewayConfig: GatewayConfig;
 
   constructor(opts: {
     botConfig: ResolvedBotConfig;
@@ -158,6 +160,7 @@ export class BotInstance {
     memorySettings?: () => MemoryConfig;
   }) {
     this.config = opts.botConfig;
+    this.gatewayConfig = opts.gatewayConfig;
     this.engineManager = opts.engineManager;
     this.scheduler = opts.scheduler;
     this.jobManager = opts.jobs;
@@ -331,8 +334,9 @@ export class BotInstance {
     return res;
   }
 
-  updateConfig(newConfig: ResolvedBotConfig): void {
+  updateConfig(newConfig: ResolvedBotConfig, gatewayConfig?: GatewayConfig): void {
     this.config = newConfig;
+    if (gatewayConfig) this.gatewayConfig = gatewayConfig;
     this.name = newConfig.name;
     this.allowFrom = this.loadAllowFrom();
     this.runtimeGroups = this.loadRuntimeGroups();
@@ -1813,14 +1817,22 @@ export class BotInstance {
     const adapter = msg.channelType === "discord" ? this.discord : this.telegram;
     if (adapter?.downloadFile && allAttachments.length > 0) {
       const downloadsDir = join(this.dataDir, "downloads", this.botId, msg.chatId);
+      const keepPaths = new Set<string>();
       for (const att of allAttachments) {
         try {
           const localPath = await adapter.downloadFile(att.fileId, downloadsDir, att.fileName);
+          keepPaths.add(localPath);
           text += `\n[Attached ${att.type}: ${localPath}]`;
         } catch (err) {
           this.log.error({ error: err }, "Failed to download attachment");
         }
       }
+      const gw = this.gatewayConfig?.gateway;
+      pruneDownloadsDir(join(this.dataDir, "downloads"), {
+        maxMb: gw?.downloadsMaxMb,
+        maxAgeDays: gw?.downloadsMaxAgeDays,
+        keepPaths,
+      });
     }
     return text;
   }

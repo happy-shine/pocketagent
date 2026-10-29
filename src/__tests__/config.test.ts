@@ -1,5 +1,9 @@
 import { describe, it, expect } from "vitest";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseConfig, resolveBots } from "../config/loader.js";
+import { pruneDownloadsDir } from "../bot/downloads.js";
 
 describe("PocketAgent Config Loader & Schema", () => {
   it("turns the shared memory on and the engines' own memory off by default", () => {
@@ -145,5 +149,53 @@ bots:
 `;
     const resolvedUserBots = resolveBots(parseConfig(discordUserYaml));
     expect(resolvedUserBots[0].botId).toBe("123456789012345678");
+  });
+
+  it("parses download cache thresholds and prunes old or oversized files", () => {
+    const defaultCfg = parseConfig("bots: []\n");
+    expect(defaultCfg.gateway.downloadsMaxMb).toBe(500);
+    expect(defaultCfg.gateway.downloadsMaxAgeDays).toBe(30);
+
+    const customCfg = parseConfig("gateway:\n  downloadsMaxMb: 200\n  downloadsMaxAgeDays: 7\nbots: []\n");
+    expect(customCfg.gateway.downloadsMaxMb).toBe(200);
+    expect(customCfg.gateway.downloadsMaxAgeDays).toBe(7);
+
+    const root = mkdtempSync(join(tmpdir(), "pa-dl-prune-"));
+    try {
+      const chatDir = join(root, "bot1", "chat1");
+      mkdirSync(chatDir, { recursive: true });
+      const nowMs = Date.now();
+
+      const expiredFile = join(chatDir, "expired.bin");
+      const oldBigFile = join(chatDir, "old-big.bin");
+      const newBigFile = join(chatDir, "new-big.bin");
+      const keptFile = join(chatDir, "kept.bin");
+
+      writeFileSync(expiredFile, Buffer.alloc(100_000));
+      writeFileSync(oldBigFile, Buffer.alloc(700_000));
+      writeFileSync(newBigFile, Buffer.alloc(700_000));
+      writeFileSync(keptFile, Buffer.alloc(700_000));
+
+      utimesSync(expiredFile, new Date(nowMs - 10 * 86_400_000), new Date(nowMs - 10 * 86_400_000));
+      utimesSync(oldBigFile, new Date(nowMs - 2 * 86_400_000), new Date(nowMs - 2 * 86_400_000));
+      utimesSync(newBigFile, new Date(nowMs - 1 * 86_400_000), new Date(nowMs - 1 * 86_400_000));
+      utimesSync(keptFile, new Date(nowMs - 3 * 86_400_000), new Date(nowMs - 3 * 86_400_000));
+
+      // Cap at ~1.5 MB and 7 days, while protecting keptFile
+      const res = pruneDownloadsDir(root, {
+        maxAgeDays: 7,
+        maxMb: 1.5,
+        keepPaths: new Set([keptFile]),
+        nowMs,
+      });
+
+      expect(res.removedFiles).toBe(2);
+      expect(existsSync(expiredFile)).toBe(false);
+      expect(existsSync(oldBigFile)).toBe(false);
+      expect(existsSync(newBigFile)).toBe(true);
+      expect(existsSync(keptFile)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

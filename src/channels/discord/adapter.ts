@@ -476,7 +476,7 @@ export class DiscordAdapter implements ChannelAdapter {
         senderName: message.author.displayName || message.author.username,
         messageId: message.id,
         text,
-        isGroup: message.guildId !== null,
+        isGroup: Boolean(message.guildId),
         timestamp: Math.floor(message.createdTimestamp / 1000),
         replyToMessageId: message.reference?.messageId,
         replyText,
@@ -537,7 +537,7 @@ export class DiscordAdapter implements ChannelAdapter {
           senderName: interaction.user.displayName || interaction.user.username,
           messageId: interaction.id,
           text: textArg,
-          isGroup: interaction.guildId !== null,
+          isGroup: Boolean(interaction.guildId),
           timestamp: Math.floor(interaction.createdTimestamp / 1000),
           raw: interaction,
         };
@@ -553,6 +553,11 @@ export class DiscordAdapter implements ChannelAdapter {
           await handler(inbound);
         } catch (err) {
           this.log.error({ error: err instanceof Error ? err.message : String(err), cmd }, "Discord slash command failed");
+        } finally {
+          if (this.activeSlashInteractions.get(interaction.channelId) === interaction) {
+            this.activeSlashInteractions.delete(interaction.channelId);
+            await interaction.deleteReply().catch(() => {});
+          }
         }
         return;
       }
@@ -576,6 +581,7 @@ export class DiscordAdapter implements ChannelAdapter {
           chatId: btnInteraction.channelId,
           senderId: btnInteraction.user.id,
           senderName: btnInteraction.user.displayName || btnInteraction.user.username,
+          isGroup: Boolean(btnInteraction.guildId),
           editMessageText: async (newText: string) => {
             await btnInteraction.update({
               content: newText,
@@ -611,7 +617,7 @@ export class DiscordAdapter implements ChannelAdapter {
           senderName: btnInteraction.user.displayName || btnInteraction.user.username,
           messageId: btnInteraction.id,
           text: customId,
-          isGroup: btnInteraction.guildId !== null,
+          isGroup: Boolean(btnInteraction.guildId),
           timestamp: Math.floor(btnInteraction.createdTimestamp / 1000),
           replyToMessageId: btnInteraction.message?.id,
           raw: btnInteraction,

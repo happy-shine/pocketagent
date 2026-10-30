@@ -29,7 +29,15 @@ export interface PairingRequest {
   senderName: string;
   channelType: string;
   chatId: string;
+  isGroup?: boolean;
   code: string;
   createdAt: number;
   expiresAt: number;
+}
+
+export interface ApprovedPairing {
+  senderId: string;
+  chatId?: string;
+  channelType?: string;
+  isGroup: boolean;
 }

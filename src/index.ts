@@ -402,45 +402,55 @@ program
       let approvedBotName: string | undefined;
       let approvedSenderId: string | undefined;
       let approvedChatId: string | undefined;
+      let approvedIsGroup = false;
 
       for (const bot of targetBots) {
         const pairingPath = join(dataDir, "credentials", bot.botId, "telegram-pairing.json");
         const pm = new PairingManager(pairingPath);
         const result = pm.approve(code);
         if (result) {
-          const allowPath = join(dataDir, "credentials", bot.botId, "telegram-allowFrom.json");
-          let list: string[] = [];
-          if (existsSync(allowPath)) {
-            try { list = JSON.parse(readFileSync(allowPath, "utf-8")).allowFrom ?? []; } catch {}
-          }
-          if (!list.includes(result.senderId)) {
-            list.push(result.senderId);
-            writeFileSync(allowPath, JSON.stringify({ allowFrom: list }, null, 2));
-          }
-
-          if (result.chatId && result.chatId !== result.senderId) {
-            const groupsPath = join(dataDir, "credentials", bot.botId, "telegram-groups.json");
-            let groups: Record<string, { enabled: boolean; allowFrom?: string[] }> = {};
-            if (existsSync(groupsPath)) {
-              try { groups = JSON.parse(readFileSync(groupsPath, "utf-8")).groups ?? {}; } catch {}
+          if (result.isGroup) {
+            if (result.chatId) {
+              const groupsPath = join(dataDir, "credentials", bot.botId, "telegram-groups.json");
+              let groups: Record<string, { enabled: boolean; allowFrom?: string[] }> = {};
+              if (existsSync(groupsPath)) {
+                try { groups = JSON.parse(readFileSync(groupsPath, "utf-8")).groups ?? {}; } catch {}
+              }
+              groups[result.chatId] = { enabled: true };
+              mkdirSync(join(dataDir, "credentials", bot.botId), { recursive: true });
+              writeFileSync(groupsPath, JSON.stringify({ groups }, null, 2));
             }
-            groups[result.chatId] = { enabled: true };
-            writeFileSync(groupsPath, JSON.stringify({ groups }, null, 2));
+          } else if (result.senderId) {
+            const allowPath = join(dataDir, "credentials", bot.botId, "telegram-allowFrom.json");
+            let list: string[] = [];
+            if (existsSync(allowPath)) {
+              try { list = JSON.parse(readFileSync(allowPath, "utf-8")).allowFrom ?? []; } catch {}
+            }
+            if (!list.includes(result.senderId)) {
+              list.push(result.senderId);
+              mkdirSync(join(dataDir, "credentials", bot.botId), { recursive: true });
+              writeFileSync(allowPath, JSON.stringify({ allowFrom: list }, null, 2));
+            }
           }
 
           approvedBotName = bot.name;
           approvedSenderId = result.senderId;
           approvedChatId = result.chatId;
+          approvedIsGroup = result.isGroup;
           break;
         }
       }
 
       if (approvedSenderId) {
         const cfgPath = opts.config ?? join(dataDir, "config.yaml");
-        const synced = syncPairingToConfig(cfgPath, approvedBotName!, approvedSenderId, approvedChatId);
-        console.log(`Approved pairing code ${code} for user ${approvedSenderId} (bot: ${approvedBotName})`);
+        const synced = syncPairingToConfig(cfgPath, approvedBotName!, approvedSenderId, approvedChatId, approvedIsGroup);
+        if (approvedIsGroup) {
+          console.log(`Approved group/channel pairing code ${code} for chat ${approvedChatId} (bot: ${approvedBotName})`);
+        } else {
+          console.log(`Approved DM pairing code ${code} for user ${approvedSenderId} (bot: ${approvedBotName})`);
+        }
         if (synced) {
-          console.log(`✓ Automatically synchronized allowlist and groups to config.yaml`);
+          console.log(`✓ Automatically synchronized ${approvedIsGroup ? "groups" : "allowlist"} to config.yaml`);
         }
       } else {
         console.error(`Pairing code ${code} not found or already approved/expired.`);
@@ -462,7 +472,8 @@ program
     } else {
       console.log("Pending pairing requests:");
       for (const { botName, p } of allPending) {
-        console.log(`  • [${botName}] Code: ${p.code} | User: ${p.senderName} (${p.senderId}) | Channel: ${p.channelType}`);
+        const scope = p.isGroup ? `Group/Channel (${p.chatId})` : "DM";
+        console.log(`  • [${botName}] Code: ${p.code} | Scope: ${scope} | User: ${p.senderName} (${p.senderId}) | Platform: ${p.channelType}`);
       }
     }
   });

@@ -191,6 +191,7 @@ export function syncPairingToConfig(
   botName: string,
   senderId: string,
   chatId?: string,
+  isGroup?: boolean,
 ): boolean {
   if (!existsSync(configPath)) return false;
   try {
@@ -199,32 +200,35 @@ export function syncPairingToConfig(
     const bots = doc.get("bots");
     if (!bots || typeof (bots as any).items === "undefined") return false;
 
+    const groupScope = typeof isGroup === "boolean" ? isGroup : Boolean(chatId && chatId !== senderId);
     let modified = false;
     for (const b of (bots as any).items) {
       if (b?.get?.("name") === botName) {
-        // Update allowFrom
-        const allowNode = b.get("allowFrom");
-        if (!allowNode) {
-          b.set("allowFrom", doc.createNode([String(senderId)]));
-          modified = true;
-        } else {
-          const items: string[] = allowNode.toJSON?.() ?? [];
-          if (!items.map(String).includes(String(senderId))) {
-            allowNode.add(doc.createNode(String(senderId)));
-            modified = true;
+        if (groupScope) {
+          // Group / guild channel pairing only authorizes that group/channel, never DM allowFrom
+          if (chatId) {
+            const groupsNode = b.get("groups");
+            if (!groupsNode) {
+              b.set("groups", doc.createNode({ [String(chatId)]: true }));
+              modified = true;
+            } else {
+              const groupMap = groupsNode.toJSON?.() ?? {};
+              if (!groupMap[String(chatId)]) {
+                groupsNode.set(doc.createNode(String(chatId)), true);
+                modified = true;
+              }
+            }
           }
-        }
-
-        // Update groups if channel / group
-        if (chatId && chatId !== senderId) {
-          const groupsNode = b.get("groups");
-          if (!groupsNode) {
-            b.set("groups", doc.createNode({ [String(chatId)]: true }));
+        } else if (senderId) {
+          // DM pairing only authorizes that user in allowFrom, never polluting groups with Discord DM channel IDs
+          const allowNode = b.get("allowFrom");
+          if (!allowNode) {
+            b.set("allowFrom", doc.createNode([String(senderId)]));
             modified = true;
           } else {
-            const groupMap = groupsNode.toJSON?.() ?? {};
-            if (!groupMap[String(chatId)]) {
-              groupsNode.set(doc.createNode(String(chatId)), true);
+            const items: string[] = allowNode.toJSON?.() ?? [];
+            if (!items.map(String).includes(String(senderId))) {
+              allowNode.add(doc.createNode(String(senderId)));
               modified = true;
             }
           }

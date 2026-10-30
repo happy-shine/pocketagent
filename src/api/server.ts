@@ -55,7 +55,9 @@ export interface ApiServerConfig {
   // Root of the shared long-term memory; undefined when it is turned off
   getMemoryDir?: () => string | undefined;
   getPendingPairings?: () => Array<{ botName: string; botId: string; req: any }>;
-  approvePairing?: (code: string) => Promise<{ ok: boolean; senderId?: string; botName?: string; error?: string }>;
+  approvePairing?: (
+    code: string,
+  ) => Promise<{ ok: boolean; senderId?: string; chatId?: string; isGroup?: boolean; botName?: string; error?: string }>;
   getAllSessions?: () => any[];
   getSessionTurns?: (botId: string, chatId: string, sessionId: string) => any;
   switchSession?: (botId: string, chatId: string, sessionId: string) => { ok: boolean; session?: any; error?: string };

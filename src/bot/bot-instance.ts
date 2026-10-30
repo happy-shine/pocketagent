@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import { checkAccess } from "../auth/access.js";
 import { PairingManager } from "../auth/pairing.js";
+import type { ApprovedPairing } from "../auth/types.js";
 import { TelegramAdapter } from "../channels/telegram/adapter.js";
 import { DiscordAdapter } from "../channels/discord/adapter.js";
 import type { ChannelAdapter, InboundMessage, InlineButton, HistoryMessage } from "../channels/types.js";
@@ -318,14 +319,17 @@ export class BotInstance {
     return allowFrom.has(senderId) || Boolean(groups[chatId]?.allowFrom?.includes(senderId));
   }
 
-  approvePairing(code: string): { senderId: string; chatId?: string } | null {
+  approvePairing(code: string): ApprovedPairing | null {
     const res = this.pairingManager.approve(code);
     if (res) {
-      this.allowFrom.add(res.senderId);
-      this.saveAllowFrom();
-      if (res.chatId && res.chatId !== res.senderId) {
-        this.runtimeGroups[res.chatId] = { enabled: true };
-        this.saveRuntimeGroups();
+      if (res.isGroup) {
+        if (res.chatId) {
+          this.runtimeGroups[res.chatId] = { enabled: true };
+          this.saveRuntimeGroups();
+        }
+      } else if (res.senderId) {
+        this.allowFrom.add(res.senderId);
+        this.saveAllowFrom();
       }
     }
     return res;
@@ -426,6 +430,7 @@ export class BotInstance {
 
     // Engine picker callback
     channel.onCallback("engine", async (ctx) => {
+      if (!this.checkCallbackAccess(ctx, channelType)) return;
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const engine = data.split(":")[1] as EngineType;
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -451,6 +456,7 @@ export class BotInstance {
 
     // Model picker callback
     channel.onCallback("model", async (ctx) => {
+      if (!this.checkCallbackAccess(ctx, channelType)) return;
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const model = data.slice("model:".length);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -492,6 +498,7 @@ export class BotInstance {
 
     // Effort picker callback
     channel.onCallback("effort", async (ctx) => {
+      if (!this.checkCallbackAccess(ctx, channelType)) return;
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const effort = data.slice("effort:".length);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -518,6 +525,7 @@ export class BotInstance {
 
     // Sessions switcher callback
     channel.onCallback("sw", async (ctx) => {
+      if (!this.checkCallbackAccess(ctx, channelType)) return;
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const idx = Number(data.split(":")[1]);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -574,8 +582,7 @@ export class BotInstance {
   }
 
   private async handleEngine(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
@@ -618,8 +625,7 @@ export class BotInstance {
   }
 
   private async handleModel(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
@@ -716,8 +722,7 @@ export class BotInstance {
   }
 
   private async handleEffort(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
@@ -817,8 +822,7 @@ export class BotInstance {
   }
 
   private async handleStatus(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
@@ -867,8 +871,7 @@ export class BotInstance {
 
   /** Shows what the agent remembers about this chat and across the bot's chats. */
   private async handleMemory(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
     const root = this.engineManager.getMemoryDir();
     if (!root) {
       await channel.send({ chatId: msg.chatId, text: "Long-term memory is turned off (`memory.enabled: false`)." });
@@ -901,8 +904,7 @@ export class BotInstance {
   }
 
   private async handleNew(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const arg = msg.text.trim();
     let explicitEngine: EngineType | undefined;
@@ -946,8 +948,7 @@ export class BotInstance {
   }
 
   private async handleSessions(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const targetIdx = Number(msg.text.trim());
     if (!isNaN(targetIdx) && targetIdx > 0) {
@@ -992,8 +993,7 @@ export class BotInstance {
   }
 
   private async handleTitle(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
@@ -1020,6 +1020,7 @@ export class BotInstance {
   }
 
   private async handleStop(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
+    if (!(await this.ensureAccess(msg, channel))) return;
     const session = this.sessionManager.resolve({
       chatId: msg.chatId,
       channelType: msg.channelType,
@@ -1036,8 +1037,7 @@ export class BotInstance {
   }
 
   private async handleBtw(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const question = msg.text.trim();
     if (!question) {
@@ -1099,8 +1099,7 @@ export class BotInstance {
   }
 
   private async handleCron(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
     if (!this.scheduler) {
       await channel.send({ chatId: msg.chatId, text: "Scheduled tasks are not available." });
       return;
@@ -1333,8 +1332,7 @@ export class BotInstance {
   }
 
   private async handleJobs(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) return;
+    if (!(await this.ensureAccess(msg, channel))) return;
     const manager = this.jobManager;
     if (!manager) {
       await channel.send({ chatId: msg.chatId, text: "Background jobs are not available." });
@@ -1664,6 +1662,7 @@ export class BotInstance {
   }
 
   private async handleHelp(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
+    if (!(await this.ensureAccess(msg, channel))) return;
     const helpText = [
       `🎒 *PocketAgent — 4-in-1 AI Gateway*`,
       ``,
@@ -1689,17 +1688,7 @@ export class BotInstance {
   }
 
   private async handleMessage(msg: InboundMessage, channel: ChannelAdapter, opts: { queue?: boolean } = {}): Promise<void> {
-    const access = this.checkAccess(msg);
-    if (!access.allowed) {
-      if (access.reason === "needs_pairing" || access.reason === "needs_group_pairing") {
-        const req = this.pairingManager.challenge(msg.senderId, msg.senderName, msg.channelType, msg.chatId);
-        await channel.send({
-          chatId: msg.chatId,
-          text: `🔒 Access restricted. Your pairing code is:\n\n*${req.code}*\n\nApprove via terminal:\n\`pa pairing approve ${req.code}\``,
-        });
-      }
-      return;
-    }
+    if (!(await this.ensureAccess(msg, channel))) return;
 
     const hasAttachments = (msg.attachments && msg.attachments.length > 0) || (msg.replyAttachments && msg.replyAttachments.length > 0);
     if (!msg.text.trim()) {
@@ -1966,6 +1955,54 @@ export class BotInstance {
       allowFrom: [...this.loadAllowFrom()],
       groups: this.loadRuntimeGroups(),
     });
+  }
+
+  private async ensureAccess(msg: InboundMessage, channel: ChannelAdapter): Promise<boolean> {
+    const access = this.checkAccess(msg);
+    if (access.allowed) return true;
+    if (access.reason === "needs_pairing" || access.reason === "needs_group_pairing") {
+      const req = this.pairingManager.challenge(
+        msg.senderId,
+        msg.senderName,
+        msg.channelType,
+        msg.chatId,
+        msg.isGroup,
+      );
+      await channel.send({
+        chatId: msg.chatId,
+        text: `🔒 Access restricted. Your pairing code is:\n\n*${req.code}*\n\nApprove via terminal:\n\`pa pairing approve ${req.code}\``,
+      });
+    } else if ((msg.raw as any)?.isChatInputCommand?.()) {
+      await channel.send({
+        chatId: msg.chatId,
+        text: "🔒 Access restricted.",
+      });
+    }
+    return false;
+  }
+
+  private checkCallbackAccess(ctx: any, channelType: string): boolean {
+    const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
+    const senderId = String(ctx.senderId ?? ctx.from?.id ?? ctx.callbackQuery?.from?.id ?? "");
+    const chatType = ctx.callbackQuery?.message?.chat?.type;
+    const isGroup =
+      typeof ctx.isGroup === "boolean"
+        ? ctx.isGroup
+        : channelType === "telegram"
+          ? chatType === "group" || chatType === "supergroup"
+          : false;
+    if (!chatId || !senderId) return false;
+    return this.checkAccess({
+      channelType,
+      chatId,
+      senderId,
+      senderName: String(ctx.senderName ?? ctx.from?.first_name ?? senderId),
+      messageId: "",
+      text: "",
+      isGroup,
+      timestamp: 0,
+      raw: ctx,
+    }).allowed;
   }
 
   private botIdentity() {

@@ -1557,7 +1557,7 @@ export function dashboardClient() {
   function pageSecurity() {
     const pend = S.pairings.map((p) => {
       const r = p.req || {};
-      const group = r.chatId && r.chatId !== r.senderId;
+      const group = typeof r.isGroup === "boolean" ? r.isGroup : Boolean(r.chatId && r.chatId !== r.senderId && r.channelType !== "discord");
       const total = r.expiresAt && r.createdAt ? r.expiresAt - r.createdAt : 0;
       const code = String(r.code || "");
       return `<div class="pr">

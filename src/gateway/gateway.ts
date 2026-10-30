@@ -437,12 +437,20 @@ export class Gateway {
     return all;
   }
 
-  async approvePairing(code: string): Promise<{ ok: boolean; senderId?: string; botName?: string; error?: string }> {
+  async approvePairing(
+    code: string,
+  ): Promise<{ ok: boolean; senderId?: string; chatId?: string; isGroup?: boolean; botName?: string; error?: string }> {
     for (const bot of this.bots.values()) {
       const res = bot.approvePairing(code);
       if (res) {
-        syncPairingToConfig(this.configPath, bot.name, res.senderId, res.chatId);
-        return { ok: true, senderId: res.senderId, botName: bot.name };
+        syncPairingToConfig(this.configPath, bot.name, res.senderId, res.chatId, res.isGroup);
+        return {
+          ok: true,
+          senderId: res.senderId,
+          chatId: res.chatId,
+          isGroup: res.isGroup,
+          botName: bot.name,
+        };
       }
     }
     return { ok: false, error: "Pairing code not found or expired" };

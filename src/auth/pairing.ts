@@ -1,10 +1,19 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
-import type { PairingRequest } from "./types.js";
+import type { ApprovedPairing, PairingRequest } from "./types.js";
 
 const EXPIRY_MS = 3600_000;
 const MAX_PENDING = 20;
 const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+export function isGroupPairingRequest(
+  req: Pick<PairingRequest, "isGroup" | "senderId" | "chatId" | "channelType">,
+): boolean {
+  if (typeof req.isGroup === "boolean") return req.isGroup;
+  if (req.senderId.startsWith("group:")) return true;
+  if (req.channelType === "telegram") return Boolean(req.chatId && req.chatId !== req.senderId);
+  return false;
+}
 
 function generateCode(): string {
   let code = "";
@@ -34,10 +43,14 @@ export class PairingManager {
     }
   }
 
-  challenge(senderId: string, senderName: string, channelType: string, chatId: string): PairingRequest {
+  challenge(senderId: string, senderName: string, channelType: string, chatId: string, isGroup = false): PairingRequest {
     this.load();
     this.cleanup();
-    const existing = this.requests.find((r) => r.senderId === senderId && r.channelType === channelType);
+    const existing = this.requests.find((r) => {
+      const rGroup = isGroupPairingRequest(r);
+      if (rGroup !== isGroup || r.channelType !== channelType) return false;
+      return isGroup ? r.chatId === chatId : r.senderId === senderId;
+    });
     if (existing) return existing;
     if (this.requests.length >= MAX_PENDING) {
       this.requests.sort((a, b) => a.createdAt - b.createdAt);
@@ -48,6 +61,7 @@ export class PairingManager {
       senderName,
       channelType,
       chatId,
+      isGroup,
       code: generateCode(),
       createdAt: Date.now(),
       expiresAt: Date.now() + EXPIRY_MS,
@@ -57,7 +71,7 @@ export class PairingManager {
     return req;
   }
 
-  approve(code: string): { senderId: string; chatId?: string } | null {
+  approve(code: string): ApprovedPairing | null {
     this.load();
     this.cleanup();
     const idx = this.requests.findIndex((r) => r.code === code.toUpperCase());
@@ -65,7 +79,12 @@ export class PairingManager {
     const req = this.requests[idx];
     this.requests.splice(idx, 1);
     this.persist();
-    return { senderId: req.senderId, chatId: req.chatId };
+    return {
+      senderId: req.senderId,
+      chatId: req.chatId,
+      channelType: req.channelType,
+      isGroup: isGroupPairingRequest(req),
+    };
   }
 
   listPending(): PairingRequest[] {

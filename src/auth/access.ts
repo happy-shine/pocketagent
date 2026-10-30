@@ -6,23 +6,27 @@ export function checkAccess(input: AccessCheckInput): AccessCheckResult {
 }
 
 function checkDmAccess(input: AccessCheckInput): AccessCheckResult {
+  const validSender = Boolean(input.senderId && input.senderId !== "unknown");
   switch (input.dmPolicy) {
     case "disabled":
       return { allowed: false, reason: "dm_disabled" };
     case "open":
       return { allowed: true };
     case "allowlist":
-      return input.allowFrom.includes(input.senderId)
+      return validSender && input.allowFrom.includes(input.senderId)
         ? { allowed: true }
         : { allowed: false, reason: "not_in_allowlist" };
     case "pairing":
-      return input.allowFrom.includes(input.senderId)
+      return validSender && input.allowFrom.includes(input.senderId)
         ? { allowed: true }
         : { allowed: false, reason: "needs_pairing" };
+    default:
+      return { allowed: false, reason: "dm_disabled" };
   }
 }
 
 function checkGroupAccess(input: AccessCheckInput): AccessCheckResult {
+  const validSender = Boolean(input.senderId && input.senderId !== "unknown");
   switch (input.groupPolicy) {
     case "disabled":
       return { allowed: false, reason: "group_disabled" };
@@ -36,7 +40,7 @@ function checkGroupAccess(input: AccessCheckInput): AccessCheckResult {
       if (!groupConfig.allowFrom || groupConfig.allowFrom.length === 0) {
         return { allowed: true };
       }
-      return groupConfig.allowFrom.includes(input.senderId)
+      return validSender && groupConfig.allowFrom.includes(input.senderId)
         ? { allowed: true }
         : { allowed: false, reason: "group_sender_blocked" };
     }
@@ -48,9 +52,11 @@ function checkGroupAccess(input: AccessCheckInput): AccessCheckResult {
       if (!groupConfig.allowFrom || groupConfig.allowFrom.length === 0) {
         return { allowed: true };
       }
-      return groupConfig.allowFrom.includes(input.senderId)
+      return validSender && groupConfig.allowFrom.includes(input.senderId)
         ? { allowed: true }
         : { allowed: false, reason: "group_sender_blocked" };
     }
+    default:
+      return { allowed: false, reason: "group_disabled" };
   }
 }

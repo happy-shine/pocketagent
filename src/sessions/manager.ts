@@ -312,6 +312,7 @@ export class SessionManager {
     else if (engine === "codex") session.codexSessionId = engineSessionId;
     else if (engine === "agy") session.agySessionId = engineSessionId;
     else if (engine === "grok") session.grokSessionId = engineSessionId;
+    else if (engine === "minimax") session.minimaxSessionId = engineSessionId;
     session.lastActiveAt = Date.now();
   }
 
@@ -322,6 +323,7 @@ export class SessionManager {
     if (engine === "codex") return session.codexSessionId;
     if (engine === "agy") return session.agySessionId;
     if (engine === "grok") return session.grokSessionId;
+    if (engine === "minimax") return session.minimaxSessionId;
     return undefined;
   }
 

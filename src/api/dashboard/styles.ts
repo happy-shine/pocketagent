@@ -4,7 +4,7 @@ export const DASHBOARD_CSS = `
   --bg:#F4F3EF;--surface:#FFFFFF;--surface-2:#FAF9F6;--sunken:#F1EFEA;--hover:rgba(27,26,23,.045);--line:#E7E4DD;--line-2:#D7D3CA;--ink:#1B1A17;--ink-2:#55524B;--ink-3:#8E897F;--ink-4:#BAB5AB;
   --brand:#E8641B;--brand-ink:#B5480C;--brand-soft:#FDEEE3;
   --ok:#17834A;--ok-soft:#E4F3EA;--warn:#946000;--warn-soft:#FBF0D3;--warn-dot:#E0A01A;--err:#C93434;--err-soft:#FBE8E6;--run:#2160D8;--run-soft:#E6EEFC;--mute-soft:#EFEDE8;
-  --e-claude:#D97757;--e-codex:#0F9D76;--e-agy:#3F7FEA;--e-grok:#57534B;--e-minimax:#E2457A;
+  --e-claude:#D97757;--e-codex:#0F9D76;--e-agy:#3F7FEA;--e-grok:#57534B;
   --term:#17160F;--term-ink:#D9D6CC;--term-dim:#8C887C;
   --sh-1:0 1px 2px rgba(27,26,23,.05);--sh-2:0 1px 2px rgba(27,26,23,.04),0 8px 24px -6px rgba(27,26,23,.10);--sh-3:0 24px 60px -12px rgba(27,26,23,.30),0 0 0 1px rgba(27,26,23,.06);
   color-scheme:light}
@@ -117,7 +117,7 @@ svg.i{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-widt
 .chip.sm{height:17px;font-size:10.5px;padding:0 5px}
 .eng{display:inline-flex;align-items:center;gap:5px;font-size:12px;font-weight:560;color:var(--ink-2);white-space:nowrap;flex:none}
 .eng::before{content:"";width:8px;height:8px;border-radius:2.5px;background:var(--ec,var(--ink-4))}
-.eng.claude{--ec:var(--e-claude)}.eng.codex{--ec:var(--e-codex)}.eng.agy{--ec:var(--e-agy)}.eng.grok{--ec:var(--e-grok)}.eng.minimax{--ec:var(--e-minimax)}
+.eng.claude{--ec:var(--e-claude)}.eng.codex{--ec:var(--e-codex)}.eng.agy{--ec:var(--e-agy)}.eng.grok{--ec:var(--e-grok)}
 .chn{width:16px;height:16px;flex:none}
 .mono{font-family:var(--mono);font-size:11.5px}
 .muted{color:var(--ink-3)}

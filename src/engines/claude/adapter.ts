@@ -62,48 +62,17 @@ export function claudeContextLimitEnv(contextLimitTokens?: number): Record<strin
   return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(contextLimitTokens, CLAUDE_MIN_AUTO_COMPACT_WINDOW)) };
 }
 
-/** Model names that belong to another engine's CLI, not to Claude Code's own (Anthropic) models. */
-export function isForeignClaudeModel(m?: string): boolean {
-  if (!m) return false;
-  const lower = m.toLowerCase();
-  return lower.startsWith("gemini") || lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("grok") || lower.startsWith("minimax");
-}
-
 export class ClaudeEngineAdapter implements EngineAdapter {
-  // "minimax" runs the same CLI against another API (MinimaxEngineAdapter)
-  readonly type: "claude" | "minimax" = "claude";
+  readonly type = "claude" as const;
   readonly supportsSteer = true;
 
   private processes = new Map<string, EngineProcess>();
-  protected config: EngineRuntimeConfig;
-  protected log: Logger;
+  private config: EngineRuntimeConfig;
+  private log: Logger;
 
-  constructor(config: EngineRuntimeConfig, log: Logger, module = "claude-engine-adapter") {
+  constructor(config: EngineRuntimeConfig, log: Logger) {
     this.config = config;
-    this.log = log.child({ module });
-  }
-
-  /** The CLI conversation this session resumes; each engine that runs Claude Code keeps its own. */
-  protected getEngineSessionId(session: Session): string | undefined {
-    return session.claudeSessionId;
-  }
-
-  protected setEngineSessionId(session: Session, id: string): void {
-    session.claudeSessionId = id;
-  }
-
-  protected resolveModel(session: Session): string | undefined {
-    const rawModel = session.engineModels?.claude ?? (!isForeignClaudeModel(session.model) ? session.model : undefined);
-    return rawModel ?? (!isForeignClaudeModel(this.config.model) ? this.config.model : undefined);
-  }
-
-  protected resolveEffort(session: Session): string | undefined {
-    return session.engineEfforts?.claude ?? session.effort ?? this.config.effort;
-  }
-
-  /** Environment the CLI starts from, before PocketAgent's own variables are added. */
-  protected spawnEnv(_model: string | undefined): NodeJS.ProcessEnv {
-    return process.env;
+    this.log = log.child({ module: "claude-engine-adapter" });
   }
 
   async getCapabilities(forceRefresh?: boolean): Promise<EngineCapabilities> {
@@ -154,8 +123,8 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     const memory = this.refreshWorkspaceRules(sessionDir, session, botId, identity);
     // Only seed memorySeen for a new conversation (or one that never recorded memory); if resuming an existing
     // conversation after an idle timeout, let takeMemoryUpdate() in sendMessage() surface any memory changes in-turn.
-    if (!this.getEngineSessionId(session) || !session.memorySeen?.[this.type]) {
-      markMemorySeen(session, this.type, memory);
+    if (!session.claudeSessionId || !session.memorySeen?.claude) {
+      markMemorySeen(session, "claude", memory);
     }
     const nativeMemoryOff = !this.config.nativeMemory;
 
@@ -166,24 +135,31 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       "--verbose",
       "--permission-mode", "bypassPermissions",
       // Hooks that relay messages sent during a turn into it
-      "--settings", JSON.stringify({ ...claudeStyleHooks(this.type), ...(nativeMemoryOff ? CLAUDE_NATIVE_MEMORY_OFF_SETTINGS : {}) }),
+      "--settings", JSON.stringify({ ...claudeStyleHooks("claude"), ...(nativeMemoryOff ? CLAUDE_NATIVE_MEMORY_OFF_SETTINGS : {}) }),
     ];
     if (memory) {
       // One directory per flag: the option is variadic and would swallow a positional argument after it
       args.push("--add-dir", memory.chat.dir, "--add-dir", memory.bot.dir);
     }
 
-    const resumeId = this.getEngineSessionId(session);
-    if (resumeId) {
-      args.push("--resume", resumeId);
+    if (session.claudeSessionId) {
+      args.push("--resume", session.claudeSessionId);
     }
 
-    const activeModel = this.resolveModel(session);
+    const isForeignModel = (m?: string) => {
+      if (!m) return false;
+      const lower = m.toLowerCase();
+      return lower.startsWith("gemini") || lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("grok");
+    };
+
+    const rawModel = session.engineModels?.claude ?? (!isForeignModel(session.model) ? session.model : undefined);
+    const activeModel = rawModel ?? (!isForeignModel(this.config.model) ? this.config.model : undefined);
     if (activeModel) {
       args.push("--model", activeModel);
     }
 
-    const activeEffort = this.resolveEffort(session);
+    const rawEffort = session.engineEfforts?.claude ?? session.effort;
+    const activeEffort = rawEffort ?? this.config.effort;
     if (activeEffort) {
       args.push("--effort", activeEffort.toLowerCase());
     }
@@ -198,7 +174,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: sessionDir,
       env: {
-        ...this.spawnEnv(activeModel),
+        ...process.env,
         ...(nativeMemoryOff ? CLAUDE_NATIVE_MEMORY_OFF_ENV : {}),
         ...claudeContextLimitEnv(this.config.contextLimitTokens),
         POCKETAGENT_SESSION_ID: session.sessionId,
@@ -208,8 +184,8 @@ export class ClaudeEngineAdapter implements EngineAdapter {
 
     const ep: EngineProcess = {
       sessionId: session.sessionId,
-      engineType: this.type,
-      engineSessionId: resumeId,
+      engineType: "claude",
+      engineSessionId: session.claudeSessionId,
       process: proc,
       busy: false,
       lastActiveAt: Date.now(),
@@ -252,15 +228,14 @@ export class ClaudeEngineAdapter implements EngineAdapter {
 
     // Check for Context Handover
     let fullPrompt = text;
-    const engineSessionId = this.getEngineSessionId(session);
-    if (!engineSessionId && session.turns && session.turns.length > 0) {
-      const primer = buildContextHandoverPrimer(session, this.type, ep.workspaceDir);
+    if (!session.claudeSessionId && session.turns && session.turns.length > 0) {
+      const primer = buildContextHandoverPrimer(session, "claude", ep.workspaceDir);
       if (primer) {
         fullPrompt = `${primer}\n\n${text}`;
       }
-    } else if (engineSessionId && session.lastEngine && session.lastEngine !== this.type) {
-      // Switched back to this engine: inject delta turns
-      const deltaTurns = getDeltaTurnsForEngine(session, this.type);
+    } else if (session.claudeSessionId && session.lastEngine && session.lastEngine !== "claude") {
+      // Switched back to Claude: inject delta turns
+      const deltaTurns = getDeltaTurnsForEngine(session, "claude");
       if (deltaTurns.length > 0) {
         const deltaLines = deltaTurns.map(
           (t) => `[${t.role === "assistant" ? `Assistant (${t.engine})` : "User"}]: ${t.text}`,
@@ -268,7 +243,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
         fullPrompt = `[Context Update while you were away]\n${deltaLines.join("\n")}\n\n${text}`;
       }
     }
-    const memoryUpdate = takeMemoryUpdate(this.config.memoryDir, botId, session, this.type);
+    const memoryUpdate = takeMemoryUpdate(this.config.memoryDir, botId, session, "claude");
     if (memoryUpdate) {
       fullPrompt = `${memoryUpdate}\n\n${fullPrompt}`;
     }
@@ -296,8 +271,8 @@ export class ClaudeEngineAdapter implements EngineAdapter {
           continue;
         }
 
-        if (typeof event.session_id === "string" && !this.getEngineSessionId(session)) {
-          this.setEngineSessionId(session, event.session_id);
+        if (typeof event.session_id === "string" && !session.claudeSessionId) {
+          session.claudeSessionId = event.session_id;
           ep.engineSessionId = event.session_id;
           yield { type: "session_started", sessionId: event.session_id };
         }
@@ -323,7 +298,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
           if (typeof meta.trigger === "string") {
             session.usage.lastCompactionTrigger = meta.trigger;
           }
-          if (session.memorySeen) delete session.memorySeen[this.type];
+          if (session.memorySeen) delete session.memorySeen.claude;
         } else if (current.type === "thinking_start" || current.subtype === "thinking" || (current.type === "content_block_start" && currentBlock?.type === "thinking")) {
           blocks.close();
           yield { type: "thinking_started" };
@@ -353,7 +328,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
             if (ctxTokens > 0) {
               session.usage = session.usage ?? {};
               session.usage.contextTokens = ctxTokens;
-              session.usage.contextEngine = this.type;
+              session.usage.contextEngine = "claude";
             }
           }
           // Each content block of an assistant message is a whole block

@@ -4,7 +4,6 @@ import { ClaudeEngineAdapter, CLAUDE_MIN_AUTO_COMPACT_WINDOW } from "./claude/ad
 import { AgyEngineAdapter } from "./agy/adapter.js";
 import { CodexEngineAdapter } from "./codex/adapter.js";
 import { GrokEngineAdapter } from "./grok/adapter.js";
-import { MinimaxEngineAdapter } from "./minimax/adapter.js";
 import type {
   BotIdentity,
   EngineAdapter,
@@ -118,31 +117,6 @@ export class EngineManager {
       nativeMemory,
     };
     this.adapters.set("grok", new GrokEngineAdapter(grokConfig, this.log));
-
-    // Initialize MiniMax adapter (Claude Code against MiniMax's Anthropic-compatible API)
-    const minimaxConfig: EngineRuntimeConfig = {
-      type: "minimax",
-      binary: config.engines.minimax.binary,
-      model: config.engines.minimax.model,
-      effort: config.engines.minimax.effort,
-      extraArgs: config.engines.minimax.extraArgs,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      workspaceDir,
-      apiPort,
-      agentsDir,
-      backgroundJobs,
-      customModels: config.engines.minimax.customModels,
-      memoryDir,
-      nativeMemory,
-      minimax: {
-        baseUrl: config.engines.minimax.baseUrl,
-        apiKey: config.engines.minimax.apiKey,
-        apiKeyFile: config.engines.minimax.apiKeyFile,
-      },
-    };
-    this.adapters.set("minimax", new MinimaxEngineAdapter(minimaxConfig, this.log));
   }
 
   /**
@@ -152,7 +126,7 @@ export class EngineManager {
   getContextLimit(engine: EngineType): number | undefined {
     const limit = this.contextLimitTokens;
     if (!limit || engine === "grok") return undefined;
-    return engine === "claude" || engine === "minimax" ? Math.max(limit, CLAUDE_MIN_AUTO_COMPACT_WINDOW) : limit;
+    return engine === "claude" ? Math.max(limit, CLAUDE_MIN_AUTO_COMPACT_WINDOW) : limit;
   }
 
   /** Where the shared memory lives, or undefined when it is turned off. */
@@ -294,26 +268,6 @@ export class EngineManager {
       backgroundJobs,
       memoryDir,
       nativeMemory,
-    });
-
-    const minimax = this.adapters.get("minimax");
-    minimax?.updateConfig({
-      binary: config.engines.minimax.binary,
-      model: config.engines.minimax.model,
-      effort: config.engines.minimax.effort,
-      extraArgs: config.engines.minimax.extraArgs,
-      customModels: config.engines.minimax.customModels,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      backgroundJobs,
-      memoryDir,
-      nativeMemory,
-      minimax: {
-        baseUrl: config.engines.minimax.baseUrl,
-        apiKey: config.engines.minimax.apiKey,
-        apiKeyFile: config.engines.minimax.apiKeyFile,
-      },
     });
   }
 

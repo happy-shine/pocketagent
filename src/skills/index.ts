@@ -128,7 +128,7 @@ curl -s -X DELETE "${base}?id=<TASK_ID>"
 - Times without a UTC offset, and cron expressions without \`tz\`, use the gateway's local timezone (the same clock as message timestamps). Pass \`"tz":"<IANA name>"\` only if the user asks for another timezone.
 - The prompt runs later with no conversation history and nobody to answer questions, so make it self-contained: what to do, which sources, output language and format.
 - For monitoring tasks ("tell me when X changes"), have the prompt keep state in files in its working directory and reply exactly [SILENT] when there is nothing new, so nothing is posted.
-- Optional fields: \`engine\` (claude|codex|agy|grok|minimax), \`model\`, \`effort\`, \`timeout_minutes\`.
+- Optional fields: \`engine\` (claude|codex|agy|grok), \`model\`, \`effort\`, \`timeout_minutes\`.
 - After creating a task, confirm its name, the schedule in plain words, and \`next_run\` from the response. If the API returns an error (e.g. the user is not allowed to manage tasks in this group), relay it.
 `.trim();
 }

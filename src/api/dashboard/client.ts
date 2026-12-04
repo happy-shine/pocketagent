@@ -36,9 +36,9 @@ export function dashboardClient() {
 
   const ic = (name, cls) => `<svg class="i${cls ? " " + cls : ""}"><use href="#i-${name}"/></svg>`;
   const chn = (ch, cls) => `<svg class="chn${cls ? " " + cls : ""}"><use href="#c-${ch === "discord" ? "dc" : "tg"}"/></svg>`;
-  const ENG = { claude: "Claude", codex: "Codex", agy: "AGY", grok: "Grok", minimax: "MiniMax" };
-  const ENG_FULL = { claude: "Claude Code", codex: "OpenAI Codex", agy: "Antigravity", grok: "xAI Grok", minimax: "MiniMax" };
-  const ENGINES = ["claude", "codex", "agy", "grok", "minimax"];
+  const ENG = { claude: "Claude", codex: "Codex", agy: "AGY", grok: "Grok" };
+  const ENG_FULL = { claude: "Claude Code", codex: "OpenAI Codex", agy: "Antigravity", grok: "xAI Grok" };
+  const ENGINES = ["claude", "codex", "agy", "grok"];
   const eng = (e) => (e ? `<span class="eng ${esc(e)}">${esc(ENG[e] || e)}</span>` : "");
   const hue = (s) => {
     let h = 0;
@@ -1480,7 +1480,7 @@ export function dashboardClient() {
   function pageEngines() {
     if (!draft) return { html: `<div class="page"><div class="empty">${L("加载中…", "Loading…")}</div></div>` };
     const de = defaultEngine();
-    const desc = { claude: L("Anthropic · CLAUDE.md 与工具调用", "Anthropic · CLAUDE.md and tools"), codex: L("OpenAI · AGENTS.md，带沙箱", "OpenAI · AGENTS.md with sandbox"), agy: L("Google · 原生技能与子代理", "Google · native skills and subagents"), grok: L("xAI · 无头会话与子代理", "xAI · headless sessions and subagents"), minimax: L("MiniMax · 经 Claude Code 运行", "MiniMax · runs through Claude Code") };
+    const desc = { claude: L("Anthropic · CLAUDE.md 与工具调用", "Anthropic · CLAUDE.md and tools"), codex: L("OpenAI · AGENTS.md，带沙箱", "OpenAI · AGENTS.md with sandbox"), agy: L("Google · 原生技能与子代理", "Google · native skills and subagents"), grok: L("xAI · 无头会话与子代理", "xAI · headless sessions and subagents") };
     const tiles = ENGINES.map((e) => {
       const n = (S.caps[e] && S.caps[e].models && S.caps[e].models.length) || 0;
       return `<button class="etile${de === e ? " on" : ""}" data-act="setPath" data-path="engines.default" data-val="${e}"><span class="rad"></span><span class="eng ${e}">${ENG_FULL[e]}</span><p>${desc[e]}</p><div class="meta">${S.loaded.models ? (n ? `<span class="dot ok"></span>${L(`已检测 · ${n} 个模型`, `Detected · ${n} models`)}` : `<span class="dot"></span>${L("未检测到模型", "No models detected")}`) : L("检测中…", "Detecting…")}</div></button>`;

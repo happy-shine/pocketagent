@@ -189,7 +189,7 @@ export class GrokEngineAdapter implements EngineAdapter {
       if (!m) return false;
       const lower = m.toLowerCase();
       return lower.startsWith("gpt") || lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("gemini")
-        || lower.startsWith("claude") || ["sonnet", "opus", "haiku", "fable"].some((n) => lower.includes(n));
+        || lower.startsWith("claude") || lower.startsWith("minimax") || ["sonnet", "opus", "haiku", "fable"].some((n) => lower.includes(n));
     };
 
     const rawModel = session.engineModels?.grok ?? (!isForeignModel(session.model) ? session.model : undefined);

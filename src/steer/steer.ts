@@ -66,7 +66,7 @@ export function decideFollowUp(input: {
 }
 
 /** Engines whose CLI has hooks that can add a message to a running turn. */
-export const STEER_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>(["claude", "grok", "agy"]);
+export const STEER_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>(["claude", "grok", "agy", "minimax"]);
 
 export const STEER_URL_ENV = "POCKETAGENT_STEER_URL";
 
@@ -126,7 +126,8 @@ export function canDeliver(
   // The session's own Antigravity conversation; subagents run the same workspace hooks in conversations of their own
   agyConversationId?: string,
 ): boolean {
-  if (engine === "claude") {
+  // MiniMax runs Claude Code too
+  if (engine === "claude" || engine === "minimax") {
     return !payload.agent_id;
   }
   if (engine === "grok") {
@@ -189,15 +190,16 @@ export function answerSteerHook(
 }
 
 /** Hook events each engine registers, as written in its hook config. */
-export const STEER_HOOK_EVENTS: Record<"claude" | "grok" | "agy", string[]> = {
+export const STEER_HOOK_EVENTS: Record<"claude" | "grok" | "agy" | "minimax", string[]> = {
   claude: ["PostToolUse", "Stop"],
+  minimax: ["PostToolUse", "Stop"],
   grok: ["PostToolUse", "Stop"],
   // PreInvocation runs before every model call, so a message lands even between parallel tool results
   agy: ["PreInvocation", "Stop"],
 };
 
 /** Hook config in the Claude Code settings layout, which Grok reads too. */
-export function claudeStyleHooks(engine: "claude" | "grok"): Record<string, unknown> {
+export function claudeStyleHooks(engine: "claude" | "grok" | "minimax"): Record<string, unknown> {
   const hooks: Record<string, unknown> = {};
   for (const event of STEER_HOOK_EVENTS[engine]) {
     hooks[event] = [{ hooks: [{ type: "command", command: steerHookCommand(engine, event), timeout: 30 }] }];

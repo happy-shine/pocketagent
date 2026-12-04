@@ -588,7 +588,7 @@ export class BotInstance {
     });
 
     const input = msg.text.trim().toLowerCase();
-    if (["claude", "codex", "agy", "grok"].includes(input)) {
+    if (["claude", "codex", "agy", "grok", "minimax"].includes(input)) {
       this.sessionManager.setEngine(session.sessionId, input as EngineType);
       await this.sessionManager.flush(msg.chatId);
       this.triggerBioSync();
@@ -607,6 +607,7 @@ export class BotInstance {
         [{ text: mark("codex", "OpenAI Codex"), data: "engine:codex" }],
         [{ text: mark("agy", "Google Antigravity"), data: "engine:agy" }],
         [{ text: mark("grok", "xAI Grok"), data: "engine:grok" }],
+        [{ text: mark("minimax", "MiniMax (Claude Code)"), data: "engine:minimax" }],
       ];
       await channel.sendWithButtons(
         msg.chatId,
@@ -616,7 +617,7 @@ export class BotInstance {
     } else {
       await channel.send({
         chatId: msg.chatId,
-        text: `Current engine: *${session.activeEngine.toUpperCase()}*\nSwitch engine using: \`/engine claude\`, \`/engine codex\`, \`/engine agy\`, or \`/engine grok\``,
+        text: `Current engine: *${session.activeEngine.toUpperCase()}*\nSwitch engine using: \`/engine claude\`, \`/engine codex\`, \`/engine agy\`, \`/engine grok\`, or \`/engine minimax\``,
       });
     }
   }
@@ -913,7 +914,7 @@ export class BotInstance {
 
     if (arg) {
       const lower = arg.toLowerCase();
-      if (["claude", "codex", "agy", "grok"].includes(lower)) {
+      if (["claude", "codex", "agy", "grok", "minimax"].includes(lower)) {
         explicitEngine = lower as EngineType;
       } else {
         title = arg;
@@ -1677,7 +1678,7 @@ export class BotInstance {
       `🎒 *PocketAgent — 4-in-1 AI Gateway*`,
       ``,
       `*Commands:*`,
-      `• \`/engine [claude|codex|agy|grok]\` — Switch CLI engine with seamless context handover`,
+      `• \`/engine [claude|codex|agy|grok|minimax]\` — Switch CLI engine with seamless context handover`,
       `• \`/model [name]\` — Dynamically choose or view models supported by current engine`,
       `• \`/effort [low|med|high]\` — Configure reasoning effort depth`,
       `• \`/status\` — View current session, engine, model & status`,

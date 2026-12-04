@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const EngineTypeSchema = z.enum(["claude", "codex", "agy", "grok"]);
+export const EngineTypeSchema = z.enum(["claude", "codex", "agy", "grok", "minimax"]);
 export type EngineType = z.infer<typeof EngineTypeSchema>;
 
 const customModelSchema = z.object({
@@ -80,6 +80,23 @@ const grokEngineSchema = z.object({
   customModels: z.array(customModelSchema).default([]),
 });
 
+// Claude Code run against MiniMax's Anthropic-compatible API. apiKey (may be "${ENV}") wins over apiKeyFile;
+// the key is read when a process starts and only ever passed in its environment.
+export const MINIMAX_DEFAULT_MODEL = "MiniMax-M3";
+export const MINIMAX_DEFAULT_BASE_URL = "https://api.minimaxi.com/anthropic";
+export const MINIMAX_DEFAULT_API_KEY_FILE = "~/.pocketagent/secrets/minimax-api-key";
+
+const minimaxEngineSchema = z.object({
+  binary: z.string().default("claude"),
+  model: z.string().default(MINIMAX_DEFAULT_MODEL),
+  effort: z.string().optional(),
+  extraArgs: z.array(z.string()).default([]),
+  customModels: z.array(customModelSchema).default([]),
+  baseUrl: z.string().default(MINIMAX_DEFAULT_BASE_URL),
+  apiKey: z.string().optional(),
+  apiKeyFile: z.string().default(MINIMAX_DEFAULT_API_KEY_FILE),
+});
+
 const enginesSchema = z.object({
   default: EngineTypeSchema.default("claude"),
   maxProcesses: z.number().int().positive().default(10),
@@ -91,6 +108,7 @@ const enginesSchema = z.object({
   codex: codexEngineSchema.default(codexEngineSchema.parse({})),
   agy: agyEngineSchema.default(agyEngineSchema.parse({})),
   grok: grokEngineSchema.default(grokEngineSchema.parse({})),
+  minimax: minimaxEngineSchema.default(minimaxEngineSchema.parse({})),
 });
 
 const schedulerSchema = z.object({
@@ -202,7 +220,7 @@ export const configSchema = z.preprocess((input) => {
 
   // Support top-level `defaultEngine` or `engine`
   const topEngine = (raw.defaultEngine ?? raw.engine) as string | undefined;
-  if (topEngine && ["claude", "codex", "agy", "grok"].includes(topEngine)) {
+  if (topEngine && ["claude", "codex", "agy", "grok", "minimax"].includes(topEngine)) {
     engines.default ??= topEngine;
   }
 
@@ -219,6 +237,7 @@ export const configSchema = z.preprocess((input) => {
   if (oldEngine?.claude) engines.claude ??= oldEngine.claude;
   if (oldEngine?.agy) engines.agy ??= oldEngine.agy;
   if (oldEngine?.grok) engines.grok ??= oldEngine.grok;
+  if (oldEngine?.minimax) engines.minimax ??= oldEngine.minimax;
 
   if (oldClaude) {
     engines.maxProcesses ??= oldClaude.maxProcesses;

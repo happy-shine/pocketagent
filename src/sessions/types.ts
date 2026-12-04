@@ -45,6 +45,7 @@ export interface Session {
   codexSessionId?: string;
   agySessionId?: string;
   grokSessionId?: string;
+  minimaxSessionId?: string;
 
   // Track switching
   lastEngine?: EngineType;

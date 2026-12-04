@@ -62,6 +62,12 @@ export interface EngineRuntimeConfig {
   memoryDir?: string;
   // Leave the CLI's own memory feature on (it is turned off by default)
   nativeMemory?: boolean;
+  // MiniMax engine (Claude Code against MiniMax's Anthropic-compatible API); the key is read at spawn time
+  minimax?: {
+    baseUrl: string;
+    apiKey?: string;
+    apiKeyFile: string;
+  };
   codex?: {
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     approvalPolicy: "untrusted" | "on-request" | "never";

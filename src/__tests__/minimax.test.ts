@@ -157,11 +157,11 @@ describe("minimax models", () => {
 
   it("lists the built-in models plus custom ones, with Claude Code's efforts", async () => {
     const caps = await discoverMinimaxCapabilities([
-      { id: "MiniMax-M4", label: "MiniMax M4" },
-      { id: "MiniMax-M3", label: "duplicate" },
+      { id: "my-minimax-model", label: "Mine" },
+      { id: "MiniMax-M4", label: "duplicate" },
     ]);
-    expect(caps.models.map((m) => m.id)).toEqual(["MiniMax-M3", "MiniMax-M3.1-Flash", "MiniMax-M2.5", "MiniMax-M4"]);
-    expect(caps.models.find((m) => m.isDefault)?.id).toBe("MiniMax-M3");
+    expect(caps.models.map((m) => m.id)).toEqual(["MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "MiniMax-M2.5", "my-minimax-model"]);
+    expect(caps.models.find((m) => m.isDefault)?.id).toBe("MiniMax-M4");
     expect(caps.supportsEffort).toBe(true);
     expect(caps.efforts.map((e) => e.id)).toEqual(["low", "medium", "high", "xhigh", "max"]);
     const flash = await discoverMinimaxCapabilities([], "MiniMax-M3.1-Flash");
@@ -195,7 +195,7 @@ describe("minimax engine wiring", () => {
       expect(em.getContextLimit("minimax")).toBe(CLAUDE_MIN_AUTO_COMPACT_WINDOW);
       expect(em.getContextLimit("minimax")).toBe(em.getContextLimit("claude"));
       const caps = await em.getAllCapabilities();
-      expect(caps.minimax.models[0].id).toBe("MiniMax-M3");
+      expect(caps.minimax.models[0].id).toBe("MiniMax-M4");
     } finally {
       await em.shutdown();
       rmSync(dataDir, { recursive: true, force: true });
@@ -289,12 +289,12 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
       expect(first.env).toMatchObject({
         ANTHROPIC_BASE_URL: MINIMAX_DEFAULT_BASE_URL,
         ANTHROPIC_AUTH_TOKEN: DUMMY_KEY,
-        ANTHROPIC_MODEL: "MiniMax-M3",
+        ANTHROPIC_MODEL: "MiniMax-M4",
         ANTHROPIC_API_KEY: null,
         CLAUDE_CODE_OAUTH_TOKEN: null,
         POCKETAGENT_SESSION_ID: "s1",
       });
-      expect(first.args).toEqual(expect.arrayContaining(["--model", "MiniMax-M3", "--effort", "max"]));
+      expect(first.args).toEqual(expect.arrayContaining(["--model", "MiniMax-M4", "--effort", "max"]));
       expect(first.args).not.toContain("--resume");
       expect(JSON.stringify(first.args)).not.toContain(DUMMY_KEY);
       const settings = JSON.parse(first.args[first.args.indexOf("--settings") + 1]);

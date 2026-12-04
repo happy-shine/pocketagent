@@ -82,7 +82,7 @@ const grokEngineSchema = z.object({
 
 // Claude Code run against MiniMax's Anthropic-compatible API. apiKey (may be "${ENV}") wins over apiKeyFile;
 // the key is read when a process starts and only ever passed in its environment.
-export const MINIMAX_DEFAULT_MODEL = "MiniMax-M3";
+export const MINIMAX_DEFAULT_MODEL = "MiniMax-M4";
 export const MINIMAX_DEFAULT_BASE_URL = "https://api.minimaxi.com/anthropic";
 export const MINIMAX_DEFAULT_API_KEY_FILE = "~/.pocketagent/secrets/minimax-api-key";
 

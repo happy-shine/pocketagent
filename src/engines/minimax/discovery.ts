@@ -16,11 +16,13 @@ const withEfforts = (m: ModelInfo): ModelInfo => ({
   supportedEfforts: MINIMAX_EFFORTS.map((e) => ({ ...e, isDefault: e.id === "high" })),
 });
 
-// Models MiniMax's Anthropic-compatible API answers (checked 2026-12-03; M2 and M2.1 are gone)
+// Models MiniMax's Anthropic-compatible API answers (checked 2026-12-03, the day M4 launched; M2 and M2.1 are gone)
 const CORE_MINIMAX_MODELS: ModelInfo[] = [
-  { id: "MiniMax-M3", label: "MiniMax M3", description: "MiniMax M3 · Flagship model" },
+  { id: "MiniMax-M4", label: "MiniMax M4", description: "MiniMax M4 · Flagship model, 1M context" },
   { id: "MiniMax-M3.1-Flash", label: "MiniMax M3.1 Flash", description: "MiniMax M3.1 Flash · Fast and lightweight" },
-  { id: "MiniMax-M2.5", label: "MiniMax M2.5", description: "MiniMax M2.5 · Previous generation" },
+  { id: "MiniMax-M3", label: "MiniMax M3", description: "MiniMax M3 · Previous flagship" },
+  { id: "MiniMax-M2.7", label: "MiniMax M2.7", description: "MiniMax M2.7 · Older generation" },
+  { id: "MiniMax-M2.5", label: "MiniMax M2.5", description: "MiniMax M2.5 · Older generation" },
 ];
 
 /** A fixed list (the API has no model listing): the built-in models, then the ones configured in config.yaml. */

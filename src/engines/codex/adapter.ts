@@ -17,6 +17,7 @@ import type {
 import { discoverCodexCapabilities } from "./discovery.js";
 import { buildCodexSpawnArgs, mapCodexEvent, parseCodexJsonLine } from "./parser.js";
 import { findCodexRollout, readCodexContextSize } from "./rollout.js";
+import { handleProcessErrors } from "../process-errors.js";
 import { TextBlocks } from "../text-blocks.js";
 import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../memory/prompt.js";
 
@@ -187,6 +188,7 @@ export class CodexEngineAdapter implements EngineAdapter {
       env: { ...process.env, POCKETAGENT_SESSION_ID: session.sessionId },
     });
     ep.process = proc;
+    handleProcessErrors(proc, this.log, session.sessionId);
 
     proc.stdin?.write(spawnCmd.stdin);
     proc.stdin?.end();

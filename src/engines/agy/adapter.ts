@@ -6,6 +6,7 @@ import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
 import { buildSystemPromptParts, splitRuleChunks } from "../prompt.js";
+import { handleProcessErrors } from "../process-errors.js";
 import { TextBlocks } from "../text-blocks.js";
 import type {
   BotIdentity,
@@ -217,6 +218,11 @@ export class AgyEngineAdapter implements EngineAdapter {
       workspaceDir: sessionDir,
     };
 
+    handleProcessErrors(proc, this.log, session.sessionId, () => {
+      if (this.processes.get(session.sessionId) === ep) {
+        this.processes.delete(session.sessionId);
+      }
+    });
     proc.on("exit", (code, signal) => {
       this.log.info({ sessionId: session.sessionId, code, signal }, "Agy process exited");
       if (this.processes.get(session.sessionId) === ep) {

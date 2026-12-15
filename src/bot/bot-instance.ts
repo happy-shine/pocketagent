@@ -1716,6 +1716,8 @@ export class BotInstance {
         const firstType = msg.attachments?.[0]?.type ?? msg.replyAttachments?.[0]?.type;
         if (firstType === "photo") {
           msg.text = "Please inspect the attached image.";
+        } else if (firstType === "video") {
+          msg.text = "Please describe what happens in the attached video.";
         } else if (firstType === "voice") {
           msg.text = "Please listen to the attached voice message and respond.";
         } else if (firstType === "audio") {
@@ -1829,6 +1831,7 @@ export class BotInstance {
           text += `\n[Attached ${att.type}: ${localPath}]`;
         } catch (err) {
           this.log.error({ error: err }, "Failed to download attachment");
+          if (att.type === "video") text += "\n[Video download failed. Ask for a smaller clip or an accessible link.]";
         }
       }
     }

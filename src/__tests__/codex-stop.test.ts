@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as parser from "../engines/codex/parser.js";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,10 +32,15 @@ describe("Codex adapter /stop", () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     rmSync(testDir, { recursive: true, force: true });
   });
 
   it("interrupts the running turn and says so, but reports nothing to stop between turns", async () => {
+    // Launch the fixture through Node so Windows needs no shebang support.
+    vi.spyOn(parser, "buildCodexSpawnArgs").mockImplementation(({ prompt }) => ({
+      cmd: process.execPath, args: [fakeCodex], stdin: prompt,
+    }));
     const adapter = new CodexEngineAdapter(
       {
         type: "codex",

@@ -190,12 +190,20 @@ export class CodexEngineAdapter implements EngineAdapter {
     ep.process = proc;
     handleProcessErrors(proc, this.log, session.sessionId);
 
-    proc.stdin?.write(spawnCmd.stdin);
-    proc.stdin?.end();
+    let processError: string | undefined;
+    const closed = new Promise<number | null>((resolve) => {
+      proc.once("error", (err) => { processError = err.message; });
+      proc.once("close", resolve);
+    });
+    proc.stderr?.resume();
+    proc.stdin?.on("error", (err) => { processError ??= err.message; });
+    proc.stdin?.end(spawnCmd.stdin);
 
     const rl = createInterface({ input: proc.stdout!, crlfDelay: Infinity });
     const blocks = new TextBlocks();
-    let sawResult = false;
+    let result: Extract<EngineEvent, { type: "result" }> | undefined;
+    let lastError: string | undefined;
+    let retry: string | undefined;
 
     try {
       for await (const line of rl) {
@@ -205,6 +213,21 @@ export class CodexEngineAdapter implements EngineAdapter {
 
         const events = mapCodexEvent(jsonEvent);
         for (const ev of events) {
+          if (ev.type === "error") {
+            // Codex reports retry progress as an error. Once forwarded, an error
+            // permanently marks the turn failed in the shared response collector.
+            const match = jsonEvent.type === "error" && /^Reconnecting(?:\.{3}|…)\s+(\d+\/\d+)\b/i.exec(ev.message.trim());
+            if (match) {
+              retry = match[1];
+              this.log.info({ sessionId: session.sessionId, attempt: retry }, "Codex reconnecting");
+              continue;
+            }
+            lastError = ev.message;
+          }
+          if (ev.type === "result") {
+            result = ev;
+            continue;
+          }
           if (ev.type === "session_started") {
             session.codexSessionId = ev.sessionId;
             ep.engineSessionId = ev.sessionId;
@@ -215,12 +238,22 @@ export class CodexEngineAdapter implements EngineAdapter {
             continue;
           }
           if (ev.type === "tool_started" || ev.type === "thinking_started") blocks.close();
-          if (ev.type === "result") sawResult = true;
           yield ev;
         }
       }
-      if (this.interrupted.delete(session.sessionId) && !sawResult) {
+      const code = await closed;
+      if (this.interrupted.delete(session.sessionId) && !result) {
         yield { type: "result", result: "(Interrupted)", isError: false };
+      } else if (result?.isError) {
+        yield result;
+      } else if (!result || code !== 0 || processError || lastError) {
+        const reason = code === 0 ? "without a terminal event" : `with ${proc.signalCode ?? "code " + code}`;
+        const detail = retry ? ` after reconnect attempt ${retry}` : "";
+        const message = lastError ?? processError ?? `Codex exited ${reason}${detail}`;
+        if (!lastError) yield { type: "error", message };
+        yield { type: "result", result: message, isError: true };
+      } else {
+        yield result;
       }
     } finally {
       rl.close();

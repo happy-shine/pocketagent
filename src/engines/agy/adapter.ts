@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { mkdirSync, existsSync, writeFileSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
-import { buildSystemPromptParts } from "../prompt.js";
+import { buildSystemPromptParts, splitRuleChunks } from "../prompt.js";
+import { handleProcessErrors } from "../process-errors.js";
 import { TextBlocks } from "../text-blocks.js";
 import type {
   BotIdentity,
@@ -17,22 +18,62 @@ import type {
 } from "../types.js";
 import { discoverAgyCapabilities } from "./discovery.js";
 import { agyHooks, steerHookUrl, STEER_URL_ENV } from "../../steer/steer.js";
+import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../memory/prompt.js";
 
-// Context size (tokens) past which the next turn starts a new Antigravity conversation. Antigravity compacts its
+// Default context size (tokens) past which the next turn starts a new Antigravity conversation; the gateway's
+// engines.contextLimitTokens replaces it, and 0 there turns the switch off. Antigravity compacts its
 // context on its own near 270k tokens, mid-task, after which it loses track of the task and of its instructions;
 // starting over between turns, with a handover of the recent conversation, avoids that.
 export const AGY_ROTATE_CONTEXT_TOKENS = 150_000;
+// Antigravity truncates any single rule file (AGENTS.md or .agents/rules/*.md) past 24,000 bytes.
+// Keep each generated rule file under 23,000 bytes and spill excess sections into .agents/rules/pa-overflow-*.md.
+export const AGY_MAX_RULE_FILE_BYTES = 23_000;
+const AGY_ALWAYS_ON_HEADER = "---\ntrigger: always_on\n---\n\n";
+// How long an interrupted Antigravity process gets to exit on SIGTERM before it is killed
+const AGY_KILL_GRACE_MS = 5000;
 
 /** How Antigravity should work, from watching it take many slow, tiny steps and lose track after compaction. */
 export const AGY_WORKING_STYLE =
-  "## Working style\n" +
-  "- Each step you take costs the user several seconds, so do more per step: put related checks and edits into one shell " +
-  "command or one script instead of one tiny command at a time, and do not re-check a file you have just inspected.\n" +
-  "- Before work that will take more than a few steps, say in one sentence what you are going to do; that text is posted to the chat.\n" +
-  "- Report only what actually happened. Never say something was done, sent or decided earlier than it was, or that you did not do something you did.\n" +
+  "## Antigravity notes\n" +
   "- Do not read Antigravity's own transcript or log files (under ~/.gemini). If your context was compacted, continue from the summary and the workspace files.";
 
 /** Adds the steer hooks to the workspace's `.agents/hooks.json`, keeping any other hooks defined there. */
+/**
+ * Splits oversized parts on paragraph boundaries and packs them into chunks where the first chunk fits in AGENTS.md
+ * (<= maxBytes) and subsequent chunks fit in .agents/rules/pa-overflow-*.md (<= maxBytes including frontmatter).
+ */
+export function splitAgyRuleChunks(parts: string[], maxBytes = AGY_MAX_RULE_FILE_BYTES): string[] {
+  return splitRuleChunks(parts, maxBytes, AGY_ALWAYS_ON_HEADER);
+}
+
+function writeAgyWorkspaceRules(sessionDir: string, systemParts: string[]): void {
+  const agentsMd = join(sessionDir, "AGENTS.md");
+  const geminiMd = join(sessionDir, "GEMINI.md");
+  // Earlier versions wrote the same rules to GEMINI.md too; drop that copy, not a GEMINI.md someone else wrote
+  if (existsSync(geminiMd) && existsSync(agentsMd) && readFileSync(geminiMd, "utf-8") === readFileSync(agentsMd, "utf-8")) {
+    rmSync(geminiMd, { force: true });
+  }
+
+  const chunks = splitAgyRuleChunks(systemParts);
+  writeFileSync(agentsMd, chunks[0] ?? "");
+
+  const rulesDir = join(sessionDir, ".agents", "rules");
+  if (chunks.length > 1) {
+    mkdirSync(rulesDir, { recursive: true });
+    for (let i = 1; i < chunks.length; i++) {
+      writeFileSync(join(rulesDir, `pa-overflow-${i}.md`), `${AGY_ALWAYS_ON_HEADER}${chunks[i]}\n`);
+    }
+  }
+  if (existsSync(rulesDir)) {
+    for (const f of readdirSync(rulesDir)) {
+      const m = /^pa-overflow-(\d+)\.md$/.exec(f);
+      if (m && Number(m[1]) >= chunks.length) {
+        rmSync(join(rulesDir, f), { force: true });
+      }
+    }
+  }
+}
+
 function writeAgySteerHooks(sessionDir: string): void {
   const dir = join(sessionDir, ".agents");
   const file = join(dir, "hooks.json");
@@ -54,6 +95,8 @@ export class AgyEngineAdapter implements EngineAdapter {
   readonly supportsSteer = true;
 
   private processes = new Map<string, EngineProcess>();
+  // Sessions whose running turn /stop ended
+  private interrupted = new Set<string>();
   private config: EngineRuntimeConfig;
   private log: Logger;
 
@@ -66,9 +109,29 @@ export class AgyEngineAdapter implements EngineAdapter {
     return discoverAgyCapabilities(this.config.binary, this.config.customModels, forceRefresh);
   }
 
+  private refreshWorkspaceRules(sessionDir: string, session: Session, botId: string, identity?: BotIdentity) {
+    const memory = sessionMemorySnapshot(this.config.memoryDir, botId, session);
+    const systemParts = buildSystemPromptParts({
+      agentsDir: this.config.agentsDir,
+      botId,
+      apiPort: this.config.apiPort,
+      chatId: session.chatId,
+      channelType: session.channelType,
+      isGroup: Boolean(session.isGroup),
+      identity,
+      backgroundJobs: this.config.backgroundJobs,
+      steer: true,
+      memory,
+    });
+    systemParts.push(AGY_WORKING_STYLE);
+    writeAgyWorkspaceRules(sessionDir, systemParts);
+    return memory;
+  }
+
   acquire(session: Session, botId: string, botExtraArgs?: string[], identity?: BotIdentity): EngineProcess {
     const existing = this.processes.get(session.sessionId);
     if (existing && existing.process && !existing.process.killed) {
+      this.refreshWorkspaceRules(existing.workspaceDir, session, botId, identity);
       this.resetIdleTimer(session.sessionId);
       return existing;
     }
@@ -85,28 +148,14 @@ export class AgyEngineAdapter implements EngineAdapter {
     );
     mkdirSync(sessionDir, { recursive: true });
 
-    // Antigravity loads AGENTS.md from its working directory as rules: part of every request, so unlike a prompt
-    // they survive its context compaction. A GEMINI.md next to it would be loaded as a second copy.
-    const systemParts = buildSystemPromptParts({
-      agentsDir: this.config.agentsDir,
-      botId,
-      apiPort: this.config.apiPort,
-      chatId: session.chatId,
-      channelType: session.channelType,
-      isGroup: Boolean(session.isGroup),
-      identity,
-      backgroundJobs: this.config.backgroundJobs,
-      steer: true,
-    });
-    systemParts.push(AGY_WORKING_STYLE);
-    const content = systemParts.join("\n\n---\n\n");
-    const agentsMd = join(sessionDir, "AGENTS.md");
-    const geminiMd = join(sessionDir, "GEMINI.md");
-    // Earlier versions wrote the same rules to GEMINI.md too; drop that copy, not a GEMINI.md someone else wrote
-    if (existsSync(geminiMd) && existsSync(agentsMd) && readFileSync(geminiMd, "utf-8") === readFileSync(agentsMd, "utf-8")) {
-      rmSync(geminiMd, { force: true });
+    // Antigravity loads AGENTS.md (and .agents/rules/*.md) from its working directory as rules: part of every request,
+    // so unlike a prompt they survive its context compaction.
+    const memory = this.refreshWorkspaceRules(sessionDir, session, botId, identity);
+    // Only seed memorySeen for a brand-new conversation (or one that never recorded memory); if resuming an existing
+    // conversation after an idle timeout, let takeMemoryUpdate() in sendMessage() surface any memory changes in-turn.
+    if (!session.agySessionId || !session.memorySeen?.agy) {
+      markMemorySeen(session, "agy", memory);
     }
-    writeFileSync(agentsMd, content);
     try {
       writeAgySteerHooks(sessionDir);
     } catch (err) {
@@ -118,6 +167,9 @@ export class AgyEngineAdapter implements EngineAdapter {
       "--output-format", "stream-json",
       "--input-format", "stream-json",
     ];
+    if (memory) {
+      args.push("--add-dir", memory.chat.dir, "--add-dir", memory.bot.dir);
+    }
 
     if (session.agySessionId) {
       args.push("--conversation", session.agySessionId);
@@ -135,9 +187,12 @@ export class AgyEngineAdapter implements EngineAdapter {
       args.push("--model", activeModel);
     }
 
+    // Tiered Agy model IDs (e.g. gemini-4-argon-medium, gemini-3.8-flash-high) already encode their effort tier
+    // and reject a conflicting --effort flag with exit code 1.
+    const modelTierMatch = activeModel?.match(/-(low|medium|high)$/i);
     const rawEffort = session.engineEfforts?.agy ?? session.effort;
     const activeEffort = rawEffort ?? this.config.effort;
-    if (activeEffort && ["low", "medium", "high"].includes(activeEffort.toLowerCase())) {
+    if (!modelTierMatch && activeEffort && ["low", "medium", "high"].includes(activeEffort.toLowerCase())) {
       args.push("--effort", activeEffort.toLowerCase());
     }
 
@@ -163,6 +218,11 @@ export class AgyEngineAdapter implements EngineAdapter {
       workspaceDir: sessionDir,
     };
 
+    handleProcessErrors(proc, this.log, session.sessionId, () => {
+      if (this.processes.get(session.sessionId) === ep) {
+        this.processes.delete(session.sessionId);
+      }
+    });
     proc.on("exit", (code, signal) => {
       this.log.info({ sessionId: session.sessionId, code, signal }, "Agy process exited");
       if (this.processes.get(session.sessionId) === ep) {
@@ -191,6 +251,7 @@ export class AgyEngineAdapter implements EngineAdapter {
     ep.busy = true;
     ep.lastActiveAt = Date.now();
     this.clearIdleTimer(session.sessionId);
+    this.interrupted.delete(session.sessionId);
 
     // Check for Context Handover (the system prompt reaches Antigravity as AGENTS.md rules, see acquire)
     let fullPrompt = text;
@@ -210,6 +271,10 @@ export class AgyEngineAdapter implements EngineAdapter {
         fullPrompt = `[Context Update while you were away]\n${deltaLines.join("\n")}\n\n${text}`;
       }
     }
+    const memoryUpdate = takeMemoryUpdate(this.config.memoryDir, botId, session, "agy");
+    if (memoryUpdate) {
+      fullPrompt = `${memoryUpdate}\n\n${fullPrompt}`;
+    }
 
     const payload = JSON.stringify({
       event: "user",
@@ -228,6 +293,9 @@ export class AgyEngineAdapter implements EngineAdapter {
     const isRetryError = (message: string) =>
       /^API error \(attempt \d+\):/i.test(message) &&
       /\bEOF\b|\bECONNRESET\b|connection reset|request timed out|i\/o timeout|TLS handshake timeout/i.test(message);
+    let turnOutputTokens = 0;
+    let lastUsageStepKey: unknown;
+    let hasStreamedText = false;
 
     try {
       for await (const line of rl) {
@@ -272,16 +340,26 @@ export class AgyEngineAdapter implements EngineAdapter {
         if (eventType === "step_update" && event.step_update && typeof event.step_update === "object") {
           const step = event.step_update as Record<string, unknown>;
           if (step.step_type === "agent_response") {
+            const stepKey = step.step_index ?? step.stepIndex ?? step.step_id ?? step.id;
             const usage = step.usage as Record<string, unknown> | undefined;
             if (usage && typeof usage.input_tokens === "number") {
               contextTokens = usage.input_tokens + (typeof usage.cache_read_tokens === "number" ? usage.cache_read_tokens : 0);
+              session.usage = session.usage ?? {};
+              session.usage.contextTokens = contextTokens;
+              session.usage.contextEngine = "agy";
+              if (typeof usage.output_tokens === "number" && usage.output_tokens > 0 && stepKey !== lastUsageStepKey) {
+                lastUsageStepKey = stepKey;
+                turnOutputTokens += usage.output_tokens;
+                session.usage.lastOutputTokens = turnOutputTokens;
+                session.usage.outputTokens = (session.usage.outputTokens ?? 0) + usage.output_tokens;
+              }
             }
             if (typeof step.text_delta === "string" && step.text_delta) {
               if (pendingRetryError) responseAfterRetryError = true;
               // Deltas of one response step form one block; a different step starts a new one
-              const stepKey = step.step_index ?? step.stepIndex ?? step.step_id ?? step.id;
               const newStep = stepKey !== undefined && textStepKey !== undefined && stepKey !== textStepKey;
               if (stepKey !== undefined) textStepKey = stepKey;
+              hasStreamedText = true;
               yield blocks.text(step.text_delta, newStep);
             }
             if (step.state === "ACTIVE" && !step.text_delta) {
@@ -304,26 +382,23 @@ export class AgyEngineAdapter implements EngineAdapter {
           const resObj = (event.result ?? {}) as Record<string, unknown>;
           const responseText = typeof resObj.response === "string" ? resObj.response : undefined;
           const errorText = typeof resObj.error === "string" && resObj.error.trim() ? resObj.error.trim() : undefined;
-          const hasResponse = Boolean(responseText?.trim());
+          const hasOutput = Boolean(responseText && responseText.trim()) || hasStreamedText;
+          // A transport error that agy retried counts only if nothing was produced after it.
+          const unrecoveredRetry = pendingRetryError && !responseAfterRetryError ? pendingRetryError : undefined;
           const interrupted = ["CANCELED", "INTERRUPTED", "INVALID"].includes(String(resObj.status));
-          const recovered = hasResponse && !interrupted && (
-            resObj.status === "SUCCESS" ||
-            (pendingRetryError ? responseAfterRetryError : !errorText || isRetryError(errorText))
-          );
-          const finalError = errorText && !(recovered && isRetryError(errorText))
-            ? errorText
-            : (!recovered ? pendingRetryError : undefined);
+          const failure = errorText ?? unrecoveredRetry;
 
-          if (finalError) yield { type: "error", message: finalError };
-          else if (pendingRetryError || (errorText && recovered)) {
+          // Agy populates result.error and result.status="ERROR" on every subsequent turn once any step in the
+          // conversation trajectory has recorded an ERROR_MESSAGE (e.g. a transient HTTP retry on an earlier turn),
+          // even when the turn succeeded and produced a full response. Only emit an error when no output was produced,
+          // or when the last transport attempt failed and no response followed it.
+          if ((!hasOutput && failure) || unrecoveredRetry) {
+            yield { type: "error", message: (unrecoveredRetry ?? failure)! };
+          } else if (pendingRetryError) {
             this.log.info({ sessionId: session.sessionId }, "Agy API retry recovered; delivering final response");
           }
 
-          // Agy may mark status="ERROR" if any intermediate tool or API retry had an issue during the turn,
-          // even if it successfully recovered and generated the full response.
-          // A retained API-attempt error must not hide an answer produced after recovery.
-          // Other explicit errors and interrupted/empty responses remain failures.
-          const isError = Boolean(finalError) || interrupted || (resObj.status === "ERROR" && !hasResponse);
+          const isError = Boolean(unrecoveredRetry) || interrupted || (!hasOutput && (Boolean(errorText) || resObj.status === "ERROR"));
 
           yield {
             type: "result",
@@ -333,8 +408,10 @@ export class AgyEngineAdapter implements EngineAdapter {
           return;
         }
       }
-      // Do not silently accept a retry whose process ended before it emitted a terminal result.
-      if (pendingRetryError) {
+      if (this.interrupted.delete(session.sessionId)) {
+        yield { type: "result", result: "(Interrupted)", isError: false };
+      } else if (pendingRetryError) {
+        // Do not silently accept a retry whose process ended before it emitted a terminal result.
         yield { type: "error", message: pendingRetryError };
         yield { type: "result", isError: true };
       }
@@ -343,34 +420,46 @@ export class AgyEngineAdapter implements EngineAdapter {
       ep.busy = false;
       ep.lastActiveAt = Date.now();
       this.scheduleIdle(session.sessionId);
-      if (contextTokens > AGY_ROTATE_CONTEXT_TOKENS) {
+      const rotateAt = this.config.contextLimitTokens ?? AGY_ROTATE_CONTEXT_TOKENS;
+      if (rotateAt > 0 && contextTokens > rotateAt) {
         this.log.info(
           { sessionId: session.sessionId, conversation: session.agySessionId, contextTokens },
           "Agy conversation is large; the next turn starts a new one",
         );
+        session.usage = session.usage ?? {};
+        session.usage.compactions = (session.usage.compactions ?? 0) + 1;
+        session.usage.lastCompactionAt = Date.now();
+        session.usage.lastCompactionPreTokens = contextTokens;
+        session.usage.lastCompactionTrigger = "auto-rotate";
         session.agySessionId = undefined;
         // The new conversation gets the recent chat again, not just what was said since this turn
         session.lastContextMessageId = undefined;
+        if (session.memorySeen) delete session.memorySeen.agy;
         this.release(session.sessionId);
       }
     }
   }
 
+  /**
+   * Antigravity's stream-json input takes only "user" messages and ignores any other event, so an interrupt ends
+   * the process instead; the next turn resumes the conversation with --conversation.
+   */
   sendControl(sessionId: string, request: Record<string, unknown>): boolean {
+    if (request.subtype !== "interrupt") return false;
     const ep = this.processes.get(sessionId);
-    if (!ep || !ep.process || !ep.process.stdin || ep.process.killed) {
+    if (!ep?.busy || !ep.process || ep.process.exitCode !== null || ep.process.signalCode !== null) {
       return false;
     }
-    const msg = JSON.stringify({
-      event: "control",
-      request,
-    });
-    try {
-      ep.process.stdin.write(msg + "\n");
-      return true;
-    } catch {
-      return false;
-    }
+    const proc = ep.process;
+    this.interrupted.add(sessionId);
+    this.clearIdleTimer(sessionId);
+    this.processes.delete(sessionId);
+    proc.kill("SIGTERM");
+    // A tool command that ignores SIGTERM must not keep the turn running
+    setTimeout(() => {
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGKILL");
+    }, AGY_KILL_GRACE_MS).unref();
+    return true;
   }
 
   hasProcess(sessionId: string): boolean {

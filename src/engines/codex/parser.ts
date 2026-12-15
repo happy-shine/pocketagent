@@ -1,6 +1,8 @@
 import type { EngineEvent } from "../types.js";
 
 const MAX_DETAIL_LENGTH = 500;
+// Codex CLI defaults project_doc_max_bytes to 32,768 (32 KiB) and truncates AGENTS.md past that budget.
+export const CODEX_MAX_PROJECT_DOC_BYTES = 65_536;
 
 export interface CodexSpawnConfig {
   binary: string;
@@ -10,6 +12,12 @@ export interface CodexSpawnConfig {
   sandbox: "read-only" | "workspace-write" | "danger-full-access";
   approvalPolicy: "untrusted" | "on-request" | "never";
   ephemeral?: boolean;
+  // Leave Codex's own memories feature on; by default it is turned off
+  nativeMemory?: boolean;
+  // Directories outside the workspace the agent must be able to write to, such as the shared memory
+  writableDirs?: string[];
+  // Context size (tokens) at which Codex compacts the conversation; unset or 0 leaves its per-model default
+  autoCompactTokens?: number;
 }
 
 export interface CodexJsonEvent {
@@ -48,8 +56,20 @@ export function buildCodexSpawnArgs(config: CodexSpawnConfig): CodexSpawnCommand
     config.approvalPolicy,
     "--sandbox",
     config.sandbox,
-    "exec",
+    "-c",
+    `project_doc_max_bytes=${CODEX_MAX_PROJECT_DOC_BYTES}`,
   ];
+  if (config.autoCompactTokens) {
+    args.push("-c", `model_auto_compact_token_limit=${config.autoCompactTokens}`);
+  }
+  if (!config.nativeMemory) {
+    args.push("--disable", "memories");
+  }
+  if (config.sandbox === "workspace-write" && config.writableDirs && config.writableDirs.length > 0) {
+    // A JSON array of strings is a valid TOML array
+    args.push("-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(config.writableDirs)}`);
+  }
+  args.push("exec");
   if (config.engineSessionId) {
     args.push("resume", config.engineSessionId);
   }

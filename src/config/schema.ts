@@ -84,6 +84,9 @@ const enginesSchema = z.object({
   default: EngineTypeSchema.default("claude"),
   maxProcesses: z.number().int().positive().default(10),
   idleTimeoutMs: z.number().int().positive().default(600000),
+  // Conversation size (tokens) each engine is kept under: Claude and Codex compact their own context near it,
+  // Antigravity starts a new conversation past it. 0 leaves it to each CLI's own default.
+  contextLimitTokens: z.number().int().nonnegative().default(150000),
   claude: claudeEngineSchema.default(claudeEngineSchema.parse({})),
   codex: codexEngineSchema.default(codexEngineSchema.parse({})),
   agy: agyEngineSchema.default(agyEngineSchema.parse({})),
@@ -116,6 +119,35 @@ const jobsSchema = z.object({
 const agentMessagesSchema = z.object({
   maxPerTurn: z.number().int().positive().default(12), // per session and turn; more is refused with HTTP 429
   minIntervalMs: z.number().int().nonnegative().default(800), // gap between two of them; faster calls wait
+});
+
+const memoryAutoSchema = z.object({
+  enabled: z.boolean().default(true),
+  engine: EngineTypeSchema.optional(), // defaults to the bot's engine
+  model: z.string().optional(), // defaults to the bot's model when the engine is the bot's
+  effort: z.string().optional(),
+  idleSeconds: z.number().int().positive().default(120), // quiet time in a chat before its new turns are reviewed
+  maxPendingTurns: z.number().int().positive().default(12), // review at once when this many turns are waiting
+  timeoutMinutes: z.number().positive().default(5),
+  consolidateHours: z.number().positive().default(24), // tidy a chat's memories at most this often
+  consolidateMinMemories: z.number().int().positive().default(6), // and only once it has this many
+});
+
+// Memories whose metadata.aliases appear in a message are added to that turn in full
+const memoryRecallSchema = z.object({
+  enabled: z.boolean().default(true),
+  maxPerTurn: z.number().int().positive().default(3),
+  maxChars: z.number().int().positive().default(1500), // per memory
+});
+
+// Long-term memory shared by all engines (src/memory), kept under <dataDir>/memory
+const memorySchema = z.object({
+  enabled: z.boolean().default(true),
+  // Leave the CLIs' own memory features (Claude Code auto memory, Codex memories, Grok memory) on. Off by default:
+  // with the shared memory on, the agent would keep two diverging memories
+  nativeEngineMemory: z.boolean().default(false),
+  auto: memoryAutoSchema.default(memoryAutoSchema.parse({})),
+  recall: memoryRecallSchema.default(memoryRecallSchema.parse({})),
 });
 
 const authSchema = z.object({
@@ -160,6 +192,8 @@ const botSchema = z.object({
   // What the agent writes before a tool call: "message" posts it right away as its own message, "final" keeps it
   // for the final reply as before
   interimText: z.enum(["message", "final"]).optional(),
+  // Small line under each reply with the size of the engine's context and how full it is; on by default
+  contextFooter: z.boolean().optional(),
 });
 
 export const configSchema = z.preprocess((input) => {
@@ -206,6 +240,7 @@ export const configSchema = z.preprocess((input) => {
   scheduler: schedulerSchema.default(schedulerSchema.parse({})),
   jobs: jobsSchema.default(jobsSchema.parse({})),
   agentMessages: agentMessagesSchema.default(agentMessagesSchema.parse({})),
+  memory: memorySchema.default(memorySchema.parse({})),
   channels: channelsSchema.optional(),
   bots: z.array(botSchema).optional(),
 }));
@@ -216,3 +251,4 @@ export type TelegramChannelConfig = z.infer<typeof telegramChannelSchema>;
 export type DiscordChannelConfig = z.infer<typeof discordChannelSchema>;
 export type EnginesConfig = z.infer<typeof enginesSchema>;
 export type CustomModel = z.infer<typeof customModelSchema>;
+export type MemoryConfig = z.infer<typeof memorySchema>;

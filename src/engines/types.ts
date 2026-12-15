@@ -1,12 +1,23 @@
 import type { ChildProcess } from "node:child_process";
 import type { Session, EngineType } from "../sessions/types.js";
+import type { MemorySnapshot } from "../memory/store.js";
 
 export type { EngineType };
+
+/** Another bot of this gateway on one platform. */
+export interface PeerBot {
+  name: string;
+  channel: string;
+  username: string;
+  // Discord user id: a mention there is written <@id>
+  userId?: string;
+}
 
 export interface BotIdentity {
   name: string;
   username: string;
-  peerBots?: Array<{ name: string; username: string }>;
+  // Only bots on the platform of the chat: the others cannot be mentioned there
+  peerBots?: PeerBot[];
 }
 
 export interface ModelInfo {
@@ -39,12 +50,18 @@ export interface EngineRuntimeConfig {
   extraArgs: string[];
   maxProcesses: number;
   idleTimeoutMs: number;
+  // Conversation size (tokens) to stay under by compacting or starting over; 0 or unset leaves it to the CLI
+  contextLimitTokens?: number;
   workspaceDir: string;
   apiPort: number;
   agentsDir: string;
   customModels?: ModelInfo[];
   // Offer the background job skill to chat sessions
   backgroundJobs?: boolean;
+  // Root of the shared long-term memory (src/memory); unset when it is turned off
+  memoryDir?: string;
+  // Leave the CLI's own memory feature on (it is turned off by default)
+  nativeMemory?: boolean;
   codex?: {
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     approvalPolicy: "untrusted" | "on-request" | "never";
@@ -69,6 +86,8 @@ export interface EngineProcess {
   lastActiveAt: number;
   idleTimer?: ReturnType<typeof setTimeout>;
   workspaceDir: string;
+  // The shared memory as written into the workspace's instruction file when the process was set up
+  promptMemory?: MemorySnapshot;
 }
 
 export interface EngineAdapter {

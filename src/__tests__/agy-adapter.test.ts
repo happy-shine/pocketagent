@@ -3,11 +3,12 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
-import { AGY_ROTATE_CONTEXT_TOKENS, AgyEngineAdapter } from "../engines/agy/adapter.js";
+import { AGY_MAX_RULE_FILE_BYTES, AGY_ROTATE_CONTEXT_TOKENS, AgyEngineAdapter, splitAgyRuleChunks } from "../engines/agy/adapter.js";
 import type { EngineEvent } from "../engines/types.js";
 import type { Session } from "../sessions/types.js";
 
-// Stands in for `agy` in stream-json mode: logs its argv and each prompt, answers every prompt with one turn.
+// Stands in for `agy` in stream-json mode: logs its argv and each prompt, answers every prompt with one turn
+// (except one containing HANG, which never ends).
 // The context size it reports is read from the file FAKE_AGY_CONTEXT_FILE names, so a test can change it between turns.
 const FAKE_AGY = `#!/usr/bin/env node
 const { appendFileSync, existsSync, readFileSync } = require("node:fs");
@@ -21,12 +22,21 @@ rl.on("line", (line) => {
   const msg = JSON.parse(line);
   appendFileSync(process.env.FAKE_AGY_LOG, JSON.stringify({ args, cwd: process.cwd(), prompt: msg.message.content }) + "\\n");
   out({ event: "init", conversation_id: conversation });
+  // A turn that runs until it is stopped
+  if (msg.message.content.includes("HANG")) {
+    out({ event: "step_update", step_update: { step_index: 1, step_type: "tool", state: "ACTIVE", tool_name: "run_command" } });
+    return;
+  }
   const file = process.env.FAKE_AGY_CONTEXT_FILE;
   const context = Number(file && existsSync(file) ? readFileSync(file, "utf8") : "1000");
   out({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "ACTIVE" } });
   out({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "DONE", text_delta: "ok",
-    usage: { input_tokens: 2000, cache_read_tokens: context - 2000 } } });
-  out({ event: "result", result: { conversation_id: conversation, status: "SUCCESS", response: "ok" } });
+    usage: { input_tokens: 2000, cache_read_tokens: context - 2000, output_tokens: 150 } } });
+  if (process.env.FAKE_AGY_RESULT_ERROR) {
+    out({ event: "result", result: { conversation_id: conversation, status: "ERROR", error: process.env.FAKE_AGY_RESULT_ERROR, response: "ok" } });
+  } else {
+    out({ event: "result", result: { conversation_id: conversation, status: "SUCCESS", response: "ok" } });
+  }
 });
 `;
 
@@ -107,6 +117,30 @@ describe("Antigravity adapter", () => {
     expect(calls()[0].prompt).toBe("hi");
   });
 
+  it("stops a running turn by ending the process, and resumes the conversation on the next turn", async () => {
+    const adapter = makeAdapter();
+    const session = makeSession();
+    await collect(adapter.sendMessage(session, "one", "bot-1"));
+    const conversation = session.agySessionId;
+    // Between turns there is nothing to stop
+    expect(adapter.sendControl(session.sessionId, { subtype: "interrupt" })).toBe(false);
+
+    const events: EngineEvent[] = [];
+    for await (const ev of adapter.sendMessage(session, "HANG", "bot-1")) {
+      events.push(ev);
+      if (ev.type === "tool_started") expect(adapter.sendControl(session.sessionId, { subtype: "interrupt" })).toBe(true);
+    }
+    expect(events.at(-1)).toEqual({ type: "result", result: "(Interrupted)", isError: false });
+    expect(adapter.isBusy(session.sessionId)).toBe(false);
+
+    await collect(adapter.sendMessage(session, "two", "bot-1"));
+    await adapter.shutdown();
+    const last = calls().at(-1);
+    expect(last.prompt).toBe("two");
+    expect(last.args).toContain("--conversation");
+    expect(last.args[last.args.indexOf("--conversation") + 1]).toBe(conversation);
+  });
+
   it("keeps a GEMINI.md it did not write", async () => {
     const adapter = makeAdapter();
     const workspace = join(testDir, "workspaces", "bot-1", "chat-1_s-agy");
@@ -158,5 +192,71 @@ describe("Antigravity adapter", () => {
     expect(last.prompt).toContain("[Context Handover Notice]");
     expect(last.prompt).toContain("did the big task");
     expect(last.prompt.endsWith("after")).toBe(true);
+    expect(session.usage?.compactions).toBe(1);
+    expect(session.usage?.lastCompactionPreTokens).toBe(AGY_ROTATE_CONTEXT_TOKENS + 1);
+  });
+
+  it("starts a new conversation at the configured context limit, and never with a limit of 0", async () => {
+    const adapter = makeAdapter();
+    const session = makeSession();
+    adapter.updateConfig({ contextLimitTokens: 50_000 });
+    setContext(50_001);
+    await collect(adapter.sendMessage(session, "one", "bot-1"));
+    expect(session.agySessionId).toBeUndefined();
+    expect(session.usage?.compactions).toBe(1);
+    expect(session.usage).toMatchObject({ contextTokens: 50_001, contextEngine: "agy" });
+
+    adapter.updateConfig({ contextLimitTokens: 0 });
+    setContext(AGY_ROTATE_CONTEXT_TOKENS + 1);
+    await collect(adapter.sendMessage(session, "two", "bot-1"));
+    await adapter.shutdown();
+    expect(session.agySessionId).toBeDefined();
+    expect(session.usage?.compactions).toBe(1);
+  });
+
+  it("omits conflicting --effort when model ID already encodes tier (-low/-medium/-high)", async () => {
+    const adapter = makeAdapter();
+    const session = makeSession();
+    session.model = "gemini-4-argon-medium";
+    session.effort = "high";
+    await collect(adapter.sendMessage(session, "hi", "bot-1"));
+    await adapter.shutdown();
+    const args = calls()[0].args;
+    expect(args).toContain("--model");
+    expect(args[args.indexOf("--model") + 1]).toBe("gemini-4-argon-medium");
+    expect(args).not.toContain("--effort");
+  });
+
+  it("ignores historical result.error when the turn produced output and records usage", async () => {
+    process.env.FAKE_AGY_RESULT_ERROR = "API error (attempt 1): request failed: stream idle timeout (5m0s): context deadline exceeded";
+    try {
+      const adapter = makeAdapter();
+      const session = makeSession();
+      const events = await collect(adapter.sendMessage(session, "upload video", "bot-1"));
+      await adapter.shutdown();
+      expect(events.some((e) => e.type === "error")).toBe(false);
+      expect(events.at(-1)).toEqual({ type: "result", result: "ok", isError: false });
+      expect(session.usage?.contextTokens).toBe(1000);
+      expect(session.usage?.outputTokens).toBe(150);
+    } finally {
+      delete process.env.FAKE_AGY_RESULT_ERROR;
+    }
+  });
+
+  it("prioritizes Long-term memory in AGENTS.md and spills excess rules into .agents/rules/pa-overflow-*.md under 23KB", () => {
+    const identity = "你是 Atri（@atri）。";
+    const soul = "# Soul\nBe concise.";
+    const bigSkills = "## Available Custom Skills\n" + "x".repeat(18_000);
+    const memoryPart = "## Long-term memory\n### Current memory\n- [no-decay](no-decay.md) — Never mention decay\n" + "m".repeat(8_000);
+    const notes = "## Antigravity notes\n- Stay focused.";
+
+    const chunks = splitAgyRuleChunks([identity, soul, bigSkills, memoryPart, notes]);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(Buffer.byteLength(chunk, "utf-8")).toBeLessThanOrEqual(AGY_MAX_RULE_FILE_BYTES);
+    }
+    expect(chunks[0]).toContain("## Long-term memory");
+    expect(chunks[0]).toContain("Never mention decay");
+    expect(chunks.slice(1).join("\n")).toContain("## Available Custom Skills");
   });
 });

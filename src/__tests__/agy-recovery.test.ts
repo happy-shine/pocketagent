@@ -104,18 +104,26 @@ describe("AGY retry recovery", () => {
     expect(events.at(-1)).toEqual({type:"result", result:"", isError:true});
   });
 
-  it("does not hide a different terminal error behind response text", async () => {
+  // Agy keeps earlier errors in result.error on later turns, so a turn that produced output succeeds.
+  it("ignores a historical non-transport error when the turn produced a response", async () => {
     frames = [answer, result("ERROR", "partial answer", "Permission denied")];
     const events = await collect();
-    expect(events).toContainEqual({type:"error", message:"Permission denied"});
-    expect(events.at(-1)).toMatchObject({isError:true});
+    expect(events.some((e) => e.type === "error")).toBe(false);
+    expect(events.at(-1)).toEqual({type:"result", result:"partial answer", isError:false});
   });
 
-  it("does not suppress a non-transport API error that has an attempt number", async () => {
+  it("ignores a historical API error with an attempt number when the turn produced a response", async () => {
     const denied = "API error (attempt 1): Permission denied";
     frames = [answer, result("ERROR", "partial answer", denied)];
     const events = await collect();
-    expect(events).toContainEqual({type:"error", message:denied});
+    expect(events.some((e) => e.type === "error")).toBe(false);
+    expect(events.at(-1)).toEqual({type:"result", result:"partial answer", isError:false});
+  });
+
+  it("still reports a result error when the turn produced no output", async () => {
+    frames = [result("ERROR", "", "Permission denied")];
+    const events = await collect();
+    expect(events).toContainEqual({type:"error", message:"Permission denied"});
     expect(events.at(-1)).toMatchObject({isError:true});
   });
 

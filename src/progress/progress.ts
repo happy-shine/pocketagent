@@ -172,6 +172,19 @@ export class ProgressTracker {
     return this.interimIds;
   }
 
+  /**
+   * Called when an external message has been sent to the chat (e.g. via /api/send-message),
+   * so the existing progress card is removed and the next update posts a fresh progress card below it.
+   */
+  async repostBelow(): Promise<void> {
+    if (this.messageId) {
+      const progressId = this.messageId;
+      this.messageId = null;
+      this.lastFlush = 0;
+      await this.channel.deleteMessage?.(this.chatId, progressId).catch(() => {});
+    }
+  }
+
   private async sendInterim(text: string): Promise<void> {
     this.holdProgress = true;
     try {
@@ -221,8 +234,14 @@ export class ProgressTracker {
   /**
    * Posts the final answer, replacing the progress message. With `mention`, the answer starts by mentioning
    * that user and is sent as a new message, because mentions added by an edit do not notify anyone.
+   * A footer is one line of plain text set small under the reply: Discord subtext, and italics on Telegram, which
+   * has no small text.
    */
-  async finish(finalText: string, buttons?: string[], opts: { mention?: { id: string; name: string } } = {}): Promise<void> {
+  async finish(
+    finalText: string,
+    buttons?: string[],
+    opts: { mention?: { id: string; name: string }; footer?: string } = {},
+  ): Promise<void> {
     await this.flushInterim();
     this.done = true;
     this.stop();
@@ -230,17 +249,20 @@ export class ProgressTracker {
 
     const isTelegram = this.channel.type === "telegram";
     const { mention } = opts;
+    const footer = opts.footer?.replace(/\s+/g, " ").trim();
     let textToSend = finalText;
     let parseMode: "HTML" | undefined;
     let plainFallback: string | undefined;
 
     if (isTelegram) {
       textToSend = markdownToTelegramHtml(finalText);
+      if (footer) textToSend += `\n\n<i>${escapeHtml(footer)}</i>`;
       if (mention) textToSend = `<a href="tg://user?id=${escapeHtml(mention.id)}">${escapeHtml(mention.name)}</a>\n${textToSend}`;
       parseMode = "HTML";
       plainFallback = stripHtml(textToSend);
-    } else if (mention) {
-      textToSend = `<@${mention.id}>\n${finalText}`;
+    } else {
+      if (footer) textToSend += `\n-# ${footer}`;
+      if (mention) textToSend = `<@${mention.id}>\n${textToSend}`;
     }
 
     if (mention && this.messageId) {
@@ -293,9 +315,10 @@ export class ProgressTracker {
           chatId: this.chatId,
           text,
           replyToMessageId: this.replyToMessageId,
+          transient: true,
         });
       } else {
-        await this.channel.editMessage(this.chatId, this.messageId, text);
+        await this.channel.editMessage(this.chatId, this.messageId, text, undefined, undefined, undefined, { transient: true });
       }
       this.lastFlush = Date.now();
     } catch {

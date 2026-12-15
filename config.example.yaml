@@ -16,11 +16,17 @@ bots:
     #   "-1003981923249": true
     # interimText: message # text the agent writes before a tool call: "message" posts it right away as its
     #                      # own message (default); "final" keeps it for the end, in front of the answer
+    # contextFooter: false # drop the small "Context 25.6k / 150k · 17%" line under each reply (Claude and agy)
 
   # Optional Discord Bot
   # - name: "my-discord-bot"
   #   channel: discord
   #   token: "MTE3..."
+
+# Optional: keep long chats sharp. Past this many tokens Claude Code and Codex summarize the conversation,
+# and Antigravity starts a new one with a handover of the recent turns. Grok keeps its own setting.
+# engines:
+#   contextLimitTokens: 150000  # default; Claude Code takes 100000 at least; 0 leaves it to each CLI
 
 # Optional: scheduled tasks (created by asking the bot in plain words, or via /cron)
 # scheduler:
@@ -42,6 +48,24 @@ bots:
 #   defaultTimeoutMs: 21600000  # 6 h per job
 #   maxTimeoutMs: 86400000      # longest timeout the agent may ask for (24 h)
 #   historyLimit: 200           # finished jobs kept, with their logs
+
+# Optional: long-term memory shared by all engines (~/.pocketagent/memory, see /memory)
+# memory:
+#   enabled: true               # chat and bot memory in every engine's system prompt
+#   nativeEngineMemory: false   # keep Claude Code auto memory, Codex memories and Grok memory off
+#   auto:                       # background upkeep of each chat's memory
+#     enabled: true
+#     engine: claude            # defaults to the bot's engine
+#     model: sonnet             # defaults to the bot's model when the engine is the bot's
+#     idleSeconds: 120          # quiet time in a chat before its new turns are reviewed
+#     maxPendingTurns: 12       # review at once when this many turns are waiting
+#     timeoutMinutes: 5
+#     consolidateHours: 24      # merge duplicates and drop expired memories at most this often
+#     consolidateMinMemories: 6
+#   recall:                     # memories whose metadata.aliases appear in a message join that turn in full
+#     enabled: true
+#     maxPerTurn: 3
+#     maxChars: 1500
 
 # Optional: chat messages the agent sends itself during a turn (POST /api/send-message)
 # agentMessages:

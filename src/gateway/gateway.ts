@@ -1,6 +1,7 @@
 import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, statSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
 import { join, resolve, relative } from "node:path";
 import type { Logger } from "pino";
+import { syncSourceSnapshot } from "../source/snapshot.js";
 import { ApiServer, type ApiSessionBinding, type CronApiResult, type JobApiResult } from "../api/server.js";
 import { DEFAULT_SEND_LIMITS } from "../api/send-limiter.js";
 import { BotInstance } from "../bot/bot-instance.js";
@@ -20,6 +21,7 @@ import { JobStore } from "../jobs/store.js";
 import { jobDuration } from "../jobs/format.js";
 import { isEphemeralSessionId, isJobActive, type BackgroundJob } from "../jobs/types.js";
 import { answerSteerHook, SteerMailbox } from "../steer/steer.js";
+import type { PeerBot } from "../engines/types.js";
 
 export interface SessionSummary {
   botId: string;
@@ -108,6 +110,9 @@ export class Gateway {
   private apiServer?: ApiServer;
   private messageStore: MessageStore;
   private bots = new Map<string, BotInstance>();
+  // Bots that could not connect, retried in the background so one unreachable bot does not keep the rest down
+  private botRetryTimers = new Map<string, NodeJS.Timeout>();
+  private stopping = false;
   private dataDir: string;
   private configPath: string;
   private configWatcher?: FSWatcher;
@@ -166,17 +171,7 @@ export class Gateway {
 
     const botConfigs = resolveBots(config);
     for (const botConfig of botConfigs) {
-      const bot = new BotInstance({
-        botConfig,
-        gatewayConfig: config,
-        engineManager: this.engineManager,
-        messageStore: this.messageStore,
-        dataDir: this.dataDir,
-        log,
-        scheduler: this.scheduler,
-        jobs: this.jobManager,
-        steerMailbox: this.steerMailbox,
-      });
+      const bot = this.createBot(botConfig, config);
       this.bots.set(bot.botId, bot);
     }
 
@@ -185,12 +180,97 @@ export class Gateway {
     }
   }
 
+  private createBot(botConfig: ResolvedBotConfig, gatewayConfig: GatewayConfig): BotInstance {
+    return new BotInstance({
+      botConfig,
+      gatewayConfig,
+      engineManager: this.engineManager,
+      messageStore: this.messageStore,
+      dataDir: this.dataDir,
+      log: this.log,
+      scheduler: this.scheduler,
+      jobs: this.jobManager,
+      steerMailbox: this.steerMailbox,
+      memorySettings: () => this.config.memory,
+    });
+  }
+
+  /**
+   * Starts a bot; when it cannot connect (its platform's API is down or unreachable for its token), logs that and
+   * keeps retrying in the background instead of failing the whole gateway, so the other bots stay up.
+   */
+  private async startBot(bot: BotInstance, attempt = 0): Promise<boolean> {
+    try {
+      await bot.start();
+      return true;
+    } catch (err) {
+      const delayMs = Math.min(30_000 * 2 ** attempt, 5 * 60_000);
+      this.log.error(
+        { bot: bot.name, botId: bot.botId, error: err instanceof Error ? err.message : String(err), retryInMs: delayMs },
+        "Bot could not start; retrying in the background",
+      );
+      this.scheduleBotRetry(bot, attempt + 1, delayMs);
+      return false;
+    }
+  }
+
+  private scheduleBotRetry(failed: BotInstance, attempt: number, delayMs: number): void {
+    this.cancelBotRetry(failed.botId);
+    const timer = setTimeout(() => {
+      this.botRetryTimers.delete(failed.botId);
+      void this.retryBot(failed, attempt);
+    }, delayMs);
+    timer.unref();
+    this.botRetryTimers.set(failed.botId, timer);
+  }
+
+  private cancelBotRetry(botId: string): void {
+    const timer = this.botRetryTimers.get(botId);
+    if (timer) clearTimeout(timer);
+    this.botRetryTimers.delete(botId);
+  }
+
+  /** A failed bot has registered its handlers already, so the retry starts a fresh instance in its place. */
+  private async retryBot(failed: BotInstance, attempt: number): Promise<void> {
+    // Stopped, or the bot was removed or replaced by a config reload meanwhile
+    if (this.stopping || this.bots.get(failed.botId) !== failed) return;
+    await this.stopBotQuietly(failed);
+    if (this.stopping || this.bots.get(failed.botId) !== failed) return;
+    const bot = this.createBot(failed.config, this.config);
+    this.bots.set(bot.botId, bot);
+    this.syncPeerBots();
+    if (await this.startBot(bot, attempt)) {
+      this.log.info({ bot: bot.name, botId: bot.botId, attempt }, "Bot started after retrying");
+      this.syncPeerBots();
+    }
+  }
+
+  /** Stopping a bot that never connected can itself fail on the same unreachable API; that must not stop the rest. */
+  private async stopBotQuietly(bot: BotInstance): Promise<void> {
+    try {
+      await bot.stop();
+    } catch (err) {
+      this.log.warn({ bot: bot.name, error: err instanceof Error ? err.message : String(err) }, "Bot did not stop cleanly");
+    }
+  }
+
   async start(): Promise<void> {
     this.log.info("Starting PocketAgent Gateway...");
+
+    // Installs and updates end in a start: refresh the read-only source copy agents are pointed at
+    const snapshot = syncSourceSnapshot(this.dataDir);
+    if (snapshot.error) this.log.warn({ error: snapshot.error }, "Could not copy PocketAgent source for agents");
+    else if (snapshot.status === "created" || snapshot.status === "updated") {
+      this.log.info({ status: snapshot.status, commit: snapshot.info?.commit }, "Copied PocketAgent source for agents");
+    }
 
     this.apiServer = new ApiServer({
       port: this.config.gateway.port,
       steerHook: (engine, event, sessionId, payload) => this.answerSteerHook(engine, event, sessionId, payload),
+      onMessageSent: async (botId, chatId) => {
+        const bot = this.bots.get(botId);
+        await bot?.repostProgress(chatId);
+      },
       getBotTelegram: (botId) => this.bots.get(botId)?.telegram,
       getBotChannel: (botId, channelType) => this.bots.get(botId)?.getChannel(channelType),
       resolveSession: (sessionId) => this.resolveApiSession(sessionId),
@@ -211,6 +291,7 @@ export class Gateway {
       onReloadConfig: () => this.reloadConfig(),
       getBotsInfo: () => this.getBotsInfo(),
       getEngineManager: () => this.engineManager,
+      getMemoryDir: () => this.engineManager.getMemoryDir(),
       getPendingPairings: () => this.getPendingPairings(),
       approvePairing: (code) => this.approvePairing(code),
       getAllSessions: () => this.getAllSessions(),
@@ -257,8 +338,8 @@ export class Gateway {
     // Notify bots of peers
     this.syncPeerBots();
 
-    for (const bot of this.bots.values()) {
-      await bot.start();
+    for (const bot of Array.from(this.bots.values())) {
+      await this.startBot(bot);
     }
     this.syncPeerBots();
 
@@ -295,11 +376,13 @@ export class Gateway {
   }
 
   private syncPeerBots(): void {
-    const peers: Array<{ name: string; username: string }> = [];
+    const peers: PeerBot[] = [];
     for (const bot of this.bots.values()) {
-      const username = bot.telegram?.username ?? bot.discord?.username;
-      if (username) {
-        peers.push({ name: bot.name, username });
+      if (bot.telegram?.username) {
+        peers.push({ name: bot.name, channel: "telegram", username: bot.telegram.username });
+      }
+      if (bot.discord?.username) {
+        peers.push({ name: bot.name, channel: "discord", username: bot.discord.username, userId: bot.discord.botUserId });
       }
     }
     for (const bot of this.bots.values()) {
@@ -341,7 +424,8 @@ export class Gateway {
       for (const [botId, bot] of Array.from(this.bots.entries())) {
         if (!newBotMap.has(botId)) {
           this.log.info({ bot: bot.name, botId }, "Stopping removed bot");
-          await bot.stop();
+          this.cancelBotRetry(botId);
+          await this.stopBotQuietly(bot);
           this.bots.delete(botId);
           changes.push(`Stopped and removed bot "${bot.name}"`);
         }
@@ -355,20 +439,12 @@ export class Gateway {
           changes.push(`Updated bot "${bc.name}"`);
         } else {
           this.log.info({ bot: bc.name, botId: bc.botId }, "Starting new bot");
-          const newBot = new BotInstance({
-            botConfig: bc,
-            gatewayConfig: freshConfig,
-            engineManager: this.engineManager,
-            messageStore: this.messageStore,
-            dataDir: this.dataDir,
-            log: this.log,
-            scheduler: this.scheduler,
-            jobs: this.jobManager,
-            steerMailbox: this.steerMailbox,
-          });
-          await newBot.start();
+          const newBot = this.createBot(bc, freshConfig);
           this.bots.set(newBot.botId, newBot);
-          changes.push(`Started new bot "${bc.name}" (${bc.channel})`);
+          const started = await this.startBot(newBot);
+          changes.push(started
+            ? `Started new bot "${bc.name}" (${bc.channel})`
+            : `New bot "${bc.name}" (${bc.channel}) could not connect; retrying in the background`);
         }
       }
 
@@ -516,7 +592,9 @@ export class Gateway {
     const bot = this.bots.get(botId);
     if (!bot) return { ok: false, error: `Bot ${botId} not found` };
     const sm = bot.getSessionManager();
-    const s = sm.createNew(chatId, engine, model, effort, title);
+    // A chat without sessions yet is on the bot's only platform
+    const channelType = bot.discord && !bot.telegram ? "discord" : bot.telegram && !bot.discord ? "telegram" : undefined;
+    const s = sm.createNew(chatId, engine, model, effort, title, { channelType });
     return { ok: true, session: s };
   }
 
@@ -908,6 +986,8 @@ export class Gateway {
 
   async stop(): Promise<void> {
     this.log.info("Stopping PocketAgent Gateway...");
+    this.stopping = true;
+    for (const botId of Array.from(this.botRetryTimers.keys())) this.cancelBotRetry(botId);
     this.scheduler.stop();
     // Running jobs keep going and are picked up again on the next start
     this.jobManager.stop();
@@ -915,7 +995,7 @@ export class Gateway {
       this.configWatcher.close();
     }
     for (const bot of this.bots.values()) {
-      await bot.stop();
+      await this.stopBotQuietly(bot);
     }
     if (this.apiServer) {
       await this.apiServer.stop();

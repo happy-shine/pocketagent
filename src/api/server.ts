@@ -110,6 +110,9 @@ export interface CronApiResult {
   job?: unknown;
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const DASHBOARD_PATHS = new Set(["/", "/dashboard", "/index.html"]);
+
 export class ApiServer {
   private server: Server;
   private config: ApiServerConfig;
@@ -130,8 +133,15 @@ export class ApiServer {
   }
 
   async start(): Promise<void> {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        reject(err.code === "EADDRINUSE"
+          ? new Error(`Port ${this.config.port} is already in use. Stop the program using it or change gateway.port in config.yaml.`)
+          : err);
+      };
+      this.server.once("error", onError);
       this.server.listen(this.config.port, "127.0.0.1", () => {
+        this.server.off("error", onError);
         this.log.info({ port: this.config.port }, "API server listening");
         resolve();
       });
@@ -141,16 +151,58 @@ export class ApiServer {
   async stop(): Promise<void> {
     return new Promise((resolve) => {
       this.server.close(() => resolve());
+      // A request still open (a hung send, a slow client) must not hold up the shutdown
+      this.server.closeAllConnections();
     });
   }
 
-  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? "/", `http://127.0.0.1:${this.config.port}`);
+  /**
+   * Why a request is refused, or undefined. The API has no login and starts agents with full permissions, so being
+   * on the loopback interface is not enough: any website open in a browser on this machine can send requests here.
+   * Browsers say where a request comes from; curl and the CLIs send none of these headers and stay unaffected.
+   */
+  private refusal(req: IncomingMessage, isPage: boolean): string | undefined {
+    const host = req.headers.host?.toLowerCase();
+    if (host) {
+      // A website can point its own domain at 127.0.0.1 (DNS rebinding); its name still shows up here
+      const name = host.replace(/:\d+$/, "");
+      const allowed = this.config.getConfig?.()?.gateway?.allowedHosts ?? [];
+      if (!LOOPBACK_HOSTS.has(name) && !allowed.some((h) => h.toLowerCase() === name)) {
+        return `Host "${host}" is not allowed; add it to gateway.allowedHosts in config.yaml if it is yours`;
+      }
+    }
+    const origin = req.headers.origin;
+    if (origin !== undefined) {
+      let originHost: string | undefined;
+      try {
+        originHost = new URL(origin).host;
+      } catch {}
+      if (!originHost || originHost !== host) return "Cross-origin requests are not allowed";
+    }
+    // Simple GETs (images, scripts) carry no Origin. Following a link to the dashboard itself is fine.
+    const site = req.headers["sec-fetch-site"];
+    if (!isPage && (site === "cross-site" || site === "same-site")) return "Cross-site requests are not allowed";
+    return undefined;
+  }
 
-    // Enable local CORS
-    res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, X-PocketAgent-Session");
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", `http://127.0.0.1:${this.config.port}`);
+    } catch {
+      res.writeHead(400);
+      res.end("Bad request");
+      return;
+    }
+
+    const isPage = (req.method === "GET" || req.method === "HEAD") && DASHBOARD_PATHS.has(url.pathname);
+    const refusal = this.refusal(req, isPage);
+    if (refusal) {
+      this.log.warn({ method: req.method, path: url.pathname, host: req.headers.host, origin: req.headers.origin }, `Refused request: ${refusal}`);
+      res.writeHead(403, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: refusal }));
+      return;
+    }
 
     if (req.method === "OPTIONS") {
       res.writeHead(204);
@@ -159,7 +211,7 @@ export class ApiServer {
     }
 
     try {
-      if ((req.method === "GET" || req.method === "HEAD") && (url.pathname === "/" || url.pathname === "/dashboard" || url.pathname === "/index.html")) {
+      if (isPage) {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         if (req.method === "HEAD") {
           res.end();
@@ -672,7 +724,6 @@ export class ApiServer {
     }
   }
 
-  /** Called by the CLIs' steer hooks; any answer other than a delivery must be `{}` so the agent carries on. */
   /**
    * The shared memory, for people rather than agents (agents use their file tools):
    * GET /api/memory lists a bot's stores, GET|DELETE /api/memory/file reads or deletes one memory.
@@ -735,6 +786,7 @@ export class ApiServer {
     }
   }
 
+  /** Called by the CLIs' steer hooks; any answer other than a delivery must be `{}` so the agent carries on. */
   private async handleSteerHook(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     const header = req.headers["x-pocketagent-session"];
     const sessionId = (Array.isArray(header) ? header[0] : header)?.trim();
@@ -813,6 +865,14 @@ export class ApiServer {
 
   private async handleSoul(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
     let botId = url.searchParams.get("bot_id");
+    // It becomes a folder name under agents/
+    const badBotId = () => {
+      if (!botId || (/^[^/\\\0]+$/.test(botId) && botId !== "." && botId !== "..")) return false;
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Invalid bot_id" }));
+      return true;
+    };
+    if (badBotId()) return;
 
     if (req.method === "GET") {
       if (!botId) {
@@ -837,6 +897,7 @@ export class ApiServer {
       try {
         const parsed = JSON.parse(body);
         content = parsed.content;
+        if (typeof content !== "string") throw new Error("content is not a string");
         if (!botId && parsed.bot_id) {
           botId = String(parsed.bot_id);
         }
@@ -851,6 +912,7 @@ export class ApiServer {
         res.end(JSON.stringify({ error: "Missing bot_id" }));
         return;
       }
+      if (badBotId()) return;
 
       const agentsDir = join(this.config.dataDir, "agents");
       const soulPath = join(agentsDir, botId, "SOUL.md");
@@ -891,7 +953,7 @@ export class ApiServer {
       return;
     }
 
-    const limit = Number(url.searchParams.get("limit") ?? "50");
+    const limit = Number(url.searchParams.get("limit")) || 50;
     const sender = url.searchParams.get("sender") ?? undefined;
     const search = url.searchParams.get("search") ?? undefined;
 

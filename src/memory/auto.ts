@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MemoryConfig } from "../config/schema.js";
 import type { Session, SessionHistoryItem } from "../sessions/types.js";
-import type { MemoryScope } from "./store.js";
+import { isMemoryFileName, redactSecrets, type MemoryScope } from "./store.js";
 import { MemoryError, MemoryWriter, parseMemoryMeta, type ScopeRef } from "./writer.js";
 
 /**
@@ -75,23 +75,49 @@ export function parseMemoryOps(output: string): MemoryOp[] | null {
         ops.push({ action: "delete", file, reason: typeof item.reason === "string" && item.reason.trim() ? item.reason.trim() : "obsolete" });
       }
     }
-    return ops.slice(0, MAX_OPS);
+    // Writes first, so that a cut or failed list never deletes what was to be merged into a file it did not write
+    return [...ops.filter((op) => op.action === "write"), ...ops.filter((op) => op.action === "delete")].slice(0, MAX_OPS);
   }
   return null;
 }
 
-/** Applies a side session's operations to the chat scope, skipping anything malformed or deleted for good. */
-export function applyMemoryOps(store: MemoryWriter, ref: ScopeRef, ops: MemoryOp[]): ApplyResult {
+/** What a side session was shown, as file -> last change; files it got only the index line of are left out. */
+export type SeenMemories = Map<string, number>;
+
+/**
+ * Applies a side session's operations to the chat scope, skipping anything malformed or deleted for good. With `seen`,
+ * also changes to memories the session did not read in full or that changed since: it works for minutes, and the
+ * chat's agent may have corrected a memory meanwhile.
+ */
+export function applyMemoryOps(store: MemoryWriter, ref: ScopeRef, list: MemoryOp[], seen?: SeenMemories): ApplyResult {
   const result: ApplyResult = { written: [], deleted: [], skipped: [] };
+  // See parseMemoryOps
+  const ops = [...list.filter((op) => op.action === "write"), ...list.filter((op) => op.action === "delete")];
+  const unseen = new Map(store.list("chat", ref).filter((e) => seen && seen.get(e.file) !== e.updatedAt).map((e) => [e.file, e]));
+  let writeFailed = false;
   const existing = new Set(store.list("chat", ref).map((e) => e.file));
   const final = new Set(store.tombstones("chat", ref).filter((t) => FINAL_TOMBSTONES.has(t.reason)).map((t) => t.file));
 
   for (const op of ops) {
-    if (!FILE_NAME.test(op.file)) {
+    if (!FILE_NAME.test(op.file) || !isMemoryFileName(op.file)) {
       result.skipped.push({ file: op.file, why: "file names are short kebab-case .md names" });
+      if (op.action === "write") writeFailed = true;
+      continue;
+    }
+    if (unseen.has(op.file) && !result.written.includes(op.file)) {
+      result.skipped.push({ file: op.file, why: "changed meanwhile, or not shown in full" });
+      if (op.action === "write") writeFailed = true;
       continue;
     }
     if (op.action === "delete") {
+      if (result.written.includes(op.file)) {
+        result.skipped.push({ file: op.file, why: "was just written" });
+        continue;
+      }
+      if (op.reason === "merged" && writeFailed) {
+        result.skipped.push({ file: op.file, why: "the file it was to be merged into may not have been written" });
+        continue;
+      }
       if (!existing.has(op.file)) {
         result.skipped.push({ file: op.file, why: "no such memory" });
         continue;
@@ -108,11 +134,13 @@ export function applyMemoryOps(store: MemoryWriter, ref: ScopeRef, ops: MemoryOp
 
     if (final.has(op.file) && !existing.has(op.file)) {
       result.skipped.push({ file: op.file, why: "deleted earlier for good" });
+      writeFailed = true;
       continue;
     }
     const fm = parseMemoryMeta(op.content);
     if (!fm.name || !fm.description || !fm.type || !MEMORY_TYPES.has(fm.type)) {
       result.skipped.push({ file: op.file, why: "frontmatter needs name, description and a known metadata.type" });
+      writeFailed = true;
       continue;
     }
     try {
@@ -120,6 +148,7 @@ export function applyMemoryOps(store: MemoryWriter, ref: ScopeRef, ops: MemoryOp
       existing.add(op.file);
       result.written.push(op.file);
     } catch (err) {
+      writeFailed = true;
       const why = err instanceof MemoryError || err instanceof Error ? err.message : String(err);
       result.skipped.push({ file: op.file, why });
     }
@@ -201,7 +230,8 @@ export function transcriptSince(
   };
 }
 
-function quoteScope(store: MemoryWriter, ref: ScopeRef): string {
+/** The chat's memories quoted for a prompt; notes the ones quoted in full in `seen`. */
+function quoteScope(store: MemoryWriter, ref: ScopeRef, seen?: SeenMemories): string {
   const entries = store.list("chat", ref);
   if (entries.length === 0) return "(none yet)";
   const out: string[] = [];
@@ -209,7 +239,7 @@ function quoteScope(store: MemoryWriter, ref: ScopeRef): string {
   for (const e of entries) {
     let text: string;
     try {
-      text = store.readText("chat", ref, e.file).trim();
+      text = redactSecrets(store.readText("chat", ref, e.file)).text.trim();
     } catch {
       continue;
     }
@@ -218,6 +248,7 @@ function quoteScope(store: MemoryWriter, ref: ScopeRef): string {
       continue;
     }
     used += text.length;
+    seen?.set(e.file, e.updatedAt);
     out.push(`<file name="${e.file}">\n${text}\n</file>`);
   }
   return out.join("\n\n");
@@ -258,6 +289,7 @@ export function buildReviewPrompt(input: {
   today: string;
   tz: string;
   transcript: string;
+  seen?: SeenMemories;
 }): string {
   const { store, ref } = input;
   const tombstones = store
@@ -282,7 +314,7 @@ Do not save market prices or other numbers that go stale within a day, credentia
 ## Existing memories of this chat
 When the conversation adds to or corrects one of these, write that file again in full instead of creating a second file on the same subject. Delete one only if the conversation shows it is wrong.
 
-${quoteScope(store, ref)}
+${quoteScope(store, ref, input.seen)}
 
 Saved elsewhere already (read-only; do not copy these into the chat):
 ${indexLines(store, "bot", ref)}
@@ -298,7 +330,7 @@ ${input.transcript}
 `;
 }
 
-export function buildConsolidationPrompt(input: { store: MemoryWriter; ref: ScopeRef; today: string; tz: string }): string {
+export function buildConsolidationPrompt(input: { store: MemoryWriter; ref: ScopeRef; today: string; tz: string; seen?: SeenMemories }): string {
   return `# Memory consolidation
 You tidy the long-term memory of a chat assistant. ${SIDE_RULE}
 
@@ -319,7 +351,7 @@ ${FILE_FORMAT}
 ${REPLY_FORMAT}
 
 ## Memories of this chat
-${quoteScope(input.store, input.ref)}
+${quoteScope(input.store, input.ref, input.seen)}
 `;
 }
 
@@ -332,7 +364,7 @@ export function buildRecallBlock(
   for (const hit of hits) {
     let text: string;
     try {
-      text = readFileSync(hit.path, "utf-8").trim();
+      text = redactSecrets(readFileSync(hit.path, "utf-8")).text.trim();
     } catch {
       continue;
     }
@@ -461,7 +493,8 @@ export class MemoryAutopilot {
     const { text, lastId, userTurns } = transcriptSince(session.turns, session.memoryCursor, tz);
     if (userTurns === 0 || !lastId) return;
     const ref = { botId: this.opts.botId, chatId: session.chatId, channelType: session.channelType };
-    const prompt = buildReviewPrompt({ store: this.opts.store, ref, today: localDate(tz), tz, transcript: text });
+    const seen: SeenMemories = new Map();
+    const prompt = buildReviewPrompt({ store: this.opts.store, ref, today: localDate(tz), tz, transcript: text, seen });
 
     // An engine failure leaves the cursor where it was, so the next turn retries these
     const output = await this.opts.runSide({
@@ -476,7 +509,7 @@ export class MemoryAutopilot {
     if (ops === null) {
       this.opts.log.warn({ chatId: session.chatId, output: output.slice(0, 300) }, "Memory review gave no usable JSON");
     } else if (ops.length > 0) {
-      const result = applyMemoryOps(this.opts.store, ref, ops);
+      const result = applyMemoryOps(this.opts.store, ref, ops, seen);
       this.opts.log.info({ chatId: session.chatId, turns: userTurns, ...result }, "Memory review saved what the chat taught");
     } else {
       this.opts.log.debug({ chatId: session.chatId, turns: userTurns }, "Memory review found nothing to keep");
@@ -498,19 +531,20 @@ export class MemoryAutopilot {
     if (dropped.length) this.opts.log.info({ chatId: session.chatId, dropped }, "Dropped expired memories");
     if (this.opts.store.list("chat", ref).length < auto.consolidateMinMemories) return;
 
+    const seen: SeenMemories = new Map();
     const output = await this.opts.runSide({
       chatId: session.chatId,
       channelType: session.channelType,
       isGroup: Boolean(session.isGroup),
       purpose: "consolidate",
-      prompt: buildConsolidationPrompt({ store: this.opts.store, ref, today, tz }),
+      prompt: buildConsolidationPrompt({ store: this.opts.store, ref, today, tz, seen }),
       timeoutMs: auto.timeoutMinutes * 60_000,
     });
     const ops = parseMemoryOps(output);
     if (ops === null) {
       this.opts.log.warn({ chatId: session.chatId, output: output.slice(0, 300) }, "Memory consolidation gave no usable JSON");
     } else if (ops.length > 0) {
-      const result = applyMemoryOps(this.opts.store, ref, ops);
+      const result = applyMemoryOps(this.opts.store, ref, ops, seen);
       this.opts.log.info({ chatId: session.chatId, ...result }, "Consolidated chat memories");
     }
     writeState(dir, statePath, { ...state, consolidatedAt: this.now });

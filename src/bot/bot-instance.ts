@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
@@ -65,6 +66,8 @@ export interface TurnInfo {
   senderName: string;
   messageId: string;
   sessionId: string;
+  // Engine the turn runs on; /engine may move the session to another one meanwhile
+  engine: EngineType;
   // Background jobs started during this turn, to cap how many one message can start
   jobsStarted: number;
   // Chat messages that belong to the turn (what started it and what joined it); a reply to one joins it too
@@ -102,20 +105,48 @@ function isSilentTurn(response: TurnResponse): boolean {
 
 /** Strips `[button: A | B]` and `<<A>>` markup from a reply and returns the button labels. */
 function extractButtons(response: string): { text: string; buttons?: string[] } {
-  let text = response;
-  const btnList: string[] = [];
-  const buttonMatch = text.match(/\[button:\s*([^\]]+)\]/i);
-  if (buttonMatch) {
-    btnList.push(...buttonMatch[1].split("|").map((b) => b.trim()).filter(Boolean));
-    text = text.replace(buttonMatch[0], "").trim();
-  }
-  const angleButtons = [...text.matchAll(/<<([^>]+)>>/g)].map((m) => m[1]);
-  if (angleButtons.length > 0) {
-    btnList.push(...angleButtons);
-    text = text.replace(/<<[^>]+>>/g, "").trim();
-  }
-  return { text, buttons: btnList.length > 0 ? btnList : undefined };
+  const labels = new Set<string>();
+  const add = (list: string[]) => {
+    for (const label of list) if (label.trim()) labels.add(label.trim());
+    return "";
+  };
+  // Code may hold "<<" of its own: std::cout << x, cat <<EOF
+  const text = response
+    .split(/(```[\s\S]*?```|`[^`\n]+`|<pre[\s>][\s\S]*?<\/pre>|<code[\s>][\s\S]*?<\/code>)/i)
+    .map((part, i) =>
+      i % 2 === 1
+        ? part
+        : part
+            .replace(/\[button:\s*([^\]]+)\]/gi, (_, list: string) => add(list.split("|")))
+            .replace(/<<([^\s<>](?:[^<>\n]*[^\s<>])?)>>/g, (_, label: string) => add([label])))
+    .join("");
+  return labels.size > 0 ? { text: text.trim(), buttons: [...labels] } : { text };
 }
+
+/** The bot's own replies use light Markdown, which Telegram only shows as such when sent as HTML. */
+function withFormattedReplies(channel: ChannelAdapter): ChannelAdapter {
+  if (channel.type !== "telegram") return channel;
+  const format = (text: string) => {
+    const html = markdownToTelegramHtml(text);
+    return { html, plain: stripHtml(html) };
+  };
+  const formatted: ChannelAdapter = Object.create(channel);
+  formatted.send = (msg) => {
+    if (msg.parseMode || !msg.text) return channel.send(msg);
+    const { html, plain } = format(msg.text);
+    return channel.send({ ...msg, text: html, parseMode: "HTML", plainFallback: plain });
+  };
+  if (channel.sendWithButtons) {
+    formatted.sendWithButtons = (chatId, text, buttons) => {
+      const { html, plain } = format(text);
+      return (channel as TelegramAdapter).sendWithButtons(chatId, html, buttons, undefined, "HTML", plain);
+    };
+  }
+  return formatted;
+}
+
+// Sessions listed by /sessions; Telegram allows 100 buttons and Discord 25
+const SESSIONS_SHOWN = 14;
 
 export class BotInstance {
   readonly botId: string;
@@ -325,17 +356,18 @@ export class BotInstance {
   approvePairing(code: string): { senderId: string; chatId?: string } | null {
     const res = this.pairingManager.approve(code);
     if (res) {
-      this.allowFrom.add(res.senderId);
-      this.saveAllowFrom();
+      this.savePairedUsers([...new Set([...this.loadPairedUsers(), res.senderId])]);
       if (res.chatId && res.chatId !== res.senderId) {
-        this.runtimeGroups[res.chatId] = { enabled: true };
-        this.saveRuntimeGroups();
+        this.savePairedGroups({ ...this.loadPairedGroups(), [res.chatId]: { enabled: true } });
       }
+      this.allowFrom = this.loadAllowFrom();
+      this.runtimeGroups = this.loadRuntimeGroups();
     }
     return res;
   }
 
   updateConfig(newConfig: ResolvedBotConfig): void {
+    this.revokeRemoved(this.config, newConfig);
     this.config = newConfig;
     this.name = newConfig.name;
     this.allowFrom = this.loadAllowFrom();
@@ -343,44 +375,66 @@ export class BotInstance {
     this.log.info({ bot: this.name }, "Bot configuration hot-reloaded");
   }
 
+  /**
+   * Approved pairings are kept in the credentials folder and copied to config.yaml. Taking a user or group out of
+   * config.yaml has to end their access, so they are dropped from the credentials folder as well.
+   */
+  private revokeRemoved(before: ResolvedBotConfig, after: ResolvedBotConfig): void {
+    const users = before.allowFrom.filter((id) => !after.allowFrom.includes(id));
+    const paired = this.loadPairedUsers();
+    if (paired.some((id) => users.includes(id))) {
+      this.savePairedUsers(paired.filter((id) => !users.includes(id)));
+      this.log.info({ users }, "Removed users who are no longer in the config");
+    }
+    const groups = Object.keys(before.groups).filter((id) => !after.groups[id]);
+    const pairedGroups = this.loadPairedGroups();
+    if (groups.some((id) => pairedGroups[id])) {
+      for (const id of groups) delete pairedGroups[id];
+      this.savePairedGroups(pairedGroups);
+      this.log.info({ groups }, "Removed groups that are no longer in the config");
+    }
+  }
+
+  /** Users allowed by the config or by an approved pairing. */
   private loadAllowFrom(): Set<string> {
-    const configAllow = this.config.allowFrom ?? [];
-    const filePath = join(this.dataDir, "credentials", this.botId, "telegram-allowFrom.json");
-    let fileAllow: string[] = [];
-    if (existsSync(filePath)) {
-      try {
-        fileAllow = JSON.parse(readFileSync(filePath, "utf-8")).allowFrom ?? [];
-      } catch {}
-    }
-    return new Set([...configAllow, ...fileAllow]);
+    return new Set([...(this.config.allowFrom ?? []), ...this.loadPairedUsers()]);
   }
 
-  private saveAllowFrom(): void {
-    const filePath = join(this.dataDir, "credentials", this.botId, "telegram-allowFrom.json");
-    mkdirSync(join(this.dataDir, "credentials", this.botId), { recursive: true });
-    const tmp = filePath + ".tmp";
-    writeFileSync(tmp, JSON.stringify({ allowFrom: [...this.allowFrom] }, null, 2));
-    renameSync(tmp, filePath);
-  }
-
+  /** Groups allowed by the config or by an approved pairing; what the config says about a group wins. */
   private loadRuntimeGroups(): Record<string, { enabled: boolean; allowFrom?: string[] }> {
-    const configGroups = this.config.groups ?? {};
-    const filePath = join(this.dataDir, "credentials", this.botId, "telegram-groups.json");
-    let fileGroups: Record<string, { enabled: boolean; allowFrom?: string[] }> = {};
-    if (existsSync(filePath)) {
-      try {
-        fileGroups = JSON.parse(readFileSync(filePath, "utf-8")).groups ?? {};
-      } catch {}
-    }
-    return { ...configGroups, ...fileGroups };
+    return { ...this.loadPairedGroups(), ...(this.config.groups ?? {}) };
   }
 
-  private saveRuntimeGroups(): void {
-    const filePath = join(this.dataDir, "credentials", this.botId, "telegram-groups.json");
-    mkdirSync(join(this.dataDir, "credentials", this.botId), { recursive: true });
-    const tmp = filePath + ".tmp";
-    writeFileSync(tmp, JSON.stringify({ groups: this.runtimeGroups }, null, 2));
-    renameSync(tmp, filePath);
+  private loadPairedUsers(): string[] {
+    return this.readCredentials("telegram-allowFrom.json").allowFrom ?? [];
+  }
+
+  private savePairedUsers(allowFrom: string[]): void {
+    this.writeCredentials("telegram-allowFrom.json", { allowFrom });
+  }
+
+  private loadPairedGroups(): Record<string, { enabled: boolean; allowFrom?: string[] }> {
+    return this.readCredentials("telegram-groups.json").groups ?? {};
+  }
+
+  private savePairedGroups(groups: Record<string, { enabled: boolean; allowFrom?: string[] }>): void {
+    this.writeCredentials("telegram-groups.json", { groups });
+  }
+
+  private readCredentials(file: string): any {
+    try {
+      return JSON.parse(readFileSync(join(this.dataDir, "credentials", this.botId, file), "utf-8")) ?? {};
+    } catch {
+      return {};
+    }
+  }
+
+  private writeCredentials(file: string, data: unknown): void {
+    const dir = join(this.dataDir, "credentials", this.botId);
+    mkdirSync(dir, { recursive: true });
+    const tmp = join(dir, `${file}.tmp`);
+    writeFileSync(tmp, JSON.stringify(data, null, 2));
+    renameSync(tmp, join(dir, file));
   }
 
   async start(): Promise<void> {
@@ -406,7 +460,8 @@ export class BotInstance {
     await this.sessionManager.flushAll();
   }
 
-  private registerCommands(channel: ChannelAdapter): void {
+  private registerCommands(adapter: ChannelAdapter): void {
+    const channel = withFormattedReplies(adapter);
     channel.onCommand("engine", (msg) => this.handleEngine(msg, channel));
     channel.onCommand("cli", (msg) => this.handleEngine(msg, channel));
     channel.onCommand("model", (msg) => this.handleModel(msg, channel));
@@ -416,20 +471,36 @@ export class BotInstance {
     channel.onCommand("new", (msg) => this.handleNew(msg, channel));
     channel.onCommand("sessions", (msg) => this.handleSessions(msg, channel));
     channel.onCommand("title", (msg) => this.handleTitle(msg, channel));
-    channel.onCommand("btw", (msg) => this.handleBtw(msg, channel));
+    channel.onCommand("btw", (msg) => this.handleBtw(msg, adapter));
     channel.onCommand("stop", (msg) => this.handleStop(msg, channel));
-    channel.onCommand("queue", (msg) => this.handleMessage(msg, channel, { queue: true }));
+    channel.onCommand("queue", (msg) => this.handleMessage(msg, adapter, { queue: true }));
     channel.onCommand("cron", (msg) => this.handleCron(msg, channel));
     channel.onCommand("jobs", (msg) => this.handleJobs(msg, channel));
     channel.onCommand("memory", (msg) => this.handleMemory(msg, channel));
     channel.onCommand("help", (msg) => this.handleHelp(msg, channel));
+    // Sent by Telegram's Start button: a new user gets the pairing code, others the help
+    channel.onCommand("start", (msg) =>
+      this.checkAccess(msg).allowed ? this.handleHelp(msg, channel) : this.handleMessage(msg, channel));
   }
 
   private registerCallbacks(channel: ChannelAdapter, channelType: string): void {
     if (!channel.onCallback) return;
+    // Everyone in a group sees the bot's buttons, so a press needs the same access as a message
+    const on = (prefix: string, handler: (ctx: any) => Promise<void>) =>
+      channel.onCallback!(prefix, async (ctx) => {
+        const chat = ctx.callbackQuery?.message?.chat;
+        const chatId = String(ctx.chatId ?? chat?.id ?? "");
+        const senderId = String(ctx.from?.id ?? ctx.senderId ?? "");
+        const isGroup: boolean = ctx.isGroup ?? (chat ? chat.type !== "private" : Boolean(this.getChatInfo(chatId)?.isGroup));
+        if (!this.checkAccess({ senderId, chatId, isGroup }).allowed) {
+          this.log.info({ chatId, senderId, button: prefix }, "Ignored a button press without access");
+          return;
+        }
+        await handler(ctx);
+      });
 
     // Engine picker callback
-    channel.onCallback("engine", async (ctx) => {
+    on("engine", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const engine = data.split(":")[1] as EngineType;
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -454,7 +525,7 @@ export class BotInstance {
     });
 
     // Model picker callback
-    channel.onCallback("model", async (ctx) => {
+    on("model", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const model = data.slice("model:".length);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -495,7 +566,7 @@ export class BotInstance {
     });
 
     // Effort picker callback
-    channel.onCallback("effort", async (ctx) => {
+    on("effort", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const effort = data.slice("effort:".length);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -521,7 +592,7 @@ export class BotInstance {
     });
 
     // Sessions switcher callback
-    channel.onCallback("sw", async (ctx) => {
+    on("sw", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const idx = Number(data.split(":")[1]);
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -540,7 +611,7 @@ export class BotInstance {
     });
 
     // Scheduled task buttons: cron:<run|pause|resume>:<jobId>
-    channel.onCallback("cron", async (ctx) => {
+    on("cron", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const [, action, jobId] = data.split(":");
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -557,7 +628,7 @@ export class BotInstance {
     });
 
     // Background job buttons: job:<stop|log>:<jobId>
-    channel.onCallback("job", async (ctx) => {
+    on("job", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const [, action, jobId] = data.split(":");
       const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
@@ -965,16 +1036,23 @@ export class BotInstance {
       }
     }
 
-    const sessions = this.sessionManager.list(msg.chatId);
-    if (sessions.length === 0) {
+    if (this.sessionManager.list(msg.chatId).length === 0) {
       await channel.send({ chatId: msg.chatId, text: "No sessions found. Send a message to start one." });
       return;
     }
 
+    const all = this.sessionManager.list(msg.chatId);
+    const sessions = all.slice(-SESSIONS_SHOWN);
+    const current = all.find((s) => s.isActive);
+    if (current && !sessions.includes(current)) sessions.unshift(current);
     const lines = sessions.map((s) => {
       const activeMark = s.isActive ? "👉 " : "   ";
       return `${activeMark}#${s.sessionNum} [${s.activeEngine.toUpperCase()}] ${s.title || "Untitled"}`;
     });
+
+    if (sessions.length < all.length) {
+      lines.push(`… ${all.length - sessions.length} older ones; switch with \`/sessions <number>\``);
+    }
 
     const buttons: InlineButton[][] = [];
     let row: InlineButton[] = [];
@@ -1023,13 +1101,14 @@ export class BotInstance {
   }
 
   private async handleStop(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
-    const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
-      channelType: msg.channelType,
-      defaultEngine: this.config.engine,
-    });
+    const access = this.checkAccess(msg);
+    if (!access.allowed) return;
 
-    let sent = this.engineManager.sendControl(session.sessionId, session.activeEngine, { subtype: "interrupt" });
+    // The running turn, which is not in the active session or engine if the user switched either meanwhile
+    const turn = this.turnSenders.get(msg.chatId);
+    const active = this.sessionManager.getActiveSession(msg.chatId);
+    const target = turn ?? (active && { sessionId: active.sessionId, engine: active.activeEngine });
+    let sent = target ? this.engineManager.sendControl(target.sessionId, target.engine, { subtype: "interrupt" }) : false;
     for (const [sideId, run] of this.sideRuns) {
       if (run.chatId !== msg.chatId || !run.engine) continue;
       if (this.engineManager.sendControl(sideId, run.engine, { subtype: "interrupt" })) sent = true;
@@ -1065,21 +1144,29 @@ export class BotInstance {
       this.sideRuns.set(session.sessionId, { chatId: msg.chatId, channelType: msg.channelType, engine: session.activeEngine });
     }
 
-    const tracker = new ProgressTracker(channel, msg.chatId, msg.messageId);
-    tracker.start();
-
-    try {
-      const response = await this.collectResponse(session, `[Quick Side Question - Do not modify workspace files]\n${question}`, tracker);
-      await tracker.finish(response.text || "(No response)");
-    } catch (err) {
-      tracker.stop();
-      await channel.send({ chatId: msg.chatId, text: `Error: ${err instanceof Error ? err.message : String(err)}` });
-    } finally {
-      if (session !== chatSession) {
-        this.sideRuns.delete(session.sessionId);
-        this.engineManager.release(session.sessionId, session.activeEngine);
+    const run = async () => {
+      const tracker = new ProgressTracker(channel, msg.chatId, msg.messageId);
+      tracker.start();
+      try {
+        const response = await this.collectResponse(session, `[Quick Side Question - Do not modify workspace files]\n${question}`, tracker);
+        if (response.isError && (response.errorMessage || !response.text)) {
+          throw new Error(response.errorMessage || `${session.activeEngine} engine failed without an error message`);
+        }
+        const { text, buttons } = extractButtons(response.text);
+        await tracker.finish(text || "(No response)", buttons);
+      } catch (err) {
+        await tracker.discard();
+        await channel.send({ chatId: msg.chatId, text: `Error: ${err instanceof Error ? err.message : String(err)}` });
+      } finally {
+        if (session !== chatSession) {
+          this.sideRuns.delete(session.sessionId);
+          this.engineManager.release(session.sessionId, session.activeEngine);
+        }
       }
-    }
+    };
+    // In the chat's own session the question is a turn like any other: messages sent meanwhile wait for it
+    if (session === chatSession) await this.enqueueTurn(msg.chatId, run);
+    else await run();
   }
 
   /** A one-off copy of a chat session to work beside it: same engine settings and workspace, recent turns as context. */
@@ -1494,6 +1581,7 @@ export class BotInstance {
     const outcome = `Background job #${job.seq} "${job.title}" ${describeJobOutcome(job)}`;
     this.sessionManager.addTurn(session.sessionId, { role: "system", text: `[${outcome}]` });
 
+    const engine = session.activeEngine;
     // The follow-up acts for the requester, e.g. if it starts the next job of a pipeline
     const tracker = new ProgressTracker(channel, job.chatId, job.originMessageId);
     this.turnSenders.set(job.chatId, {
@@ -1501,6 +1589,7 @@ export class BotInstance {
       senderName: job.requester.senderName ?? "",
       messageId: job.originMessageId ?? "",
       sessionId: session.sessionId,
+      engine,
       jobsStarted: 0,
       messageIds: new Set(job.originMessageId ? [job.originMessageId] : []),
       tracker,
@@ -1511,8 +1600,8 @@ export class BotInstance {
       const response = await this.collectResponse(session, prompt, tracker, { interim });
       const fallback = `${outcome}.${response.errorMessage ? `\n(Follow-up failed: ${response.errorMessage})` : ""}`;
       const fullText = extractButtons(response.text).text;
-      this.sessionManager.addTurn(session.sessionId, { role: "assistant", text: fullText || fallback, engine: session.activeEngine });
-      session.lastEngine = session.activeEngine;
+      this.sessionManager.addTurn(session.sessionId, { role: "assistant", text: fullText || fallback, engine });
+      session.lastEngine = engine;
       await this.sessionManager.flush(job.chatId);
       if (isSilentTurn(response)) {
         await tracker.discard();
@@ -1529,7 +1618,7 @@ export class BotInstance {
         job.isGroup && job.requester.senderId ? { id: job.requester.senderId, name: job.requester.senderName || "requester" } : undefined;
       await tracker.finish(reply, buttons, { mention, footer: this.contextFooter(session) });
     } catch (err) {
-      tracker.stop();
+      await tracker.discard();
       throw err;
     } finally {
       this.turnSenders.delete(job.chatId);
@@ -1550,7 +1639,8 @@ export class BotInstance {
     const model = settings.auto.model ?? (useBotDefaults ? this.config.model : undefined);
     const effort = settings.auto.effort ?? (useBotDefaults ? this.config.effort : undefined);
     const session: Session = {
-      sessionId: `memory-${run.chatId}`,
+      // Engines are shared by all bots, and several of them may look after the same chat
+      sessionId: `memory-${this.botId}-${run.chatId}`,
       chatId: run.chatId,
       channelType: run.channelType,
       activeEngine: engine,
@@ -1630,7 +1720,8 @@ export class BotInstance {
       session,
       promptText,
       this.botId,
-      this.config.extraArgs,
+      // Like the bot's model and effort, its extra arguments are meant for its own engine's CLI
+      session.activeEngine === this.config.engine ? this.config.extraArgs : [],
       this.botIdentity(session.channelType),
     )) {
       if (event.type === "thinking_started") {
@@ -1752,7 +1843,7 @@ export class BotInstance {
     const turn = this.turnSenders.get(msg.chatId);
     if (!turn || !this.busyChats.has(msg.chatId)) return false;
     const session = this.sessionManager.findSession(turn.sessionId);
-    if (!session || !this.engineManager.supportsSteer(session.activeEngine)) return false;
+    if (!session || !this.engineManager.supportsSteer(turn.engine)) return false;
 
     const turnMessageIds = new Set(turn.messageIds);
     const progressId = turn.tracker?.getMessageId();
@@ -1772,7 +1863,7 @@ export class BotInstance {
       : msg;
     const text = await this.formatMessage(relayed);
     // The turn may have ended while attachments downloaded; then the message gets a turn of its own
-    if (this.turnSenders.get(msg.chatId) !== turn || !this.engineManager.isBusy(turn.sessionId, session.activeEngine)) {
+    if (this.turnSenders.get(msg.chatId) !== turn || !this.engineManager.isBusy(turn.sessionId, turn.engine)) {
       return false;
     }
 
@@ -1791,10 +1882,11 @@ export class BotInstance {
         steered.add(msg.messageId);
         void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_STEER_DELIVERED);
       },
-      onUndelivered: () => {
+      // Called from another message's turn; bound so that the reply still goes to this one's forum topic
+      onUndelivered: AsyncResource.bind(() => {
         void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_QUEUED);
         void this.enqueueTurn(msg.chatId, () => this.processTurn(msg, channel));
-      },
+      }),
     });
     this.log.info({ chatId: msg.chatId, sessionId: turn.sessionId, messageId: msg.messageId }, "Message will join the running turn");
     return true;
@@ -1831,7 +1923,11 @@ export class BotInstance {
           text += `\n[Attached ${att.type}: ${localPath}]`;
         } catch (err) {
           this.log.error({ error: err }, "Failed to download attachment");
-          if (att.type === "video") text += "\n[Video download failed. Ask for a smaller clip or an accessible link.]";
+          // Otherwise the agent is asked about a file it knows nothing of
+          const name = att.fileName ? ` "${att.fileName}"` : "";
+          text += att.type === "video"
+            ? "\n[Video download failed. Ask for a smaller clip or an accessible link.]"
+            : `\n[Attached ${att.type}${name} could not be downloaded. Tell the user; a smaller file or a link may work.]`;
         }
       }
     }
@@ -1909,11 +2005,13 @@ export class BotInstance {
     });
 
     const tracker = new ProgressTracker(channel, msg.chatId, msg.messageId);
+    const engine = session.activeEngine;
     this.turnSenders.set(msg.chatId, {
       senderId: msg.senderId,
       senderName: msg.senderName,
       messageId: msg.messageId,
       sessionId: session.sessionId,
+      engine,
       jobsStarted: 0,
       messageIds: new Set([msg.messageId]),
       tracker,
@@ -1925,7 +2023,7 @@ export class BotInstance {
       const response = await this.collectResponse(session, promptText, tracker, { interim });
 
       if (response.isError) {
-        throw new Error(response.errorMessage || response.text || `${session.activeEngine} engine failed without an error message`);
+        throw new Error(response.errorMessage || response.text || `${engine} engine failed without an error message`);
       }
 
       // Check for inline buttons markup: [button: Opt1 | Opt2] or <<Opt1>>
@@ -1935,10 +2033,11 @@ export class BotInstance {
       this.sessionManager.addTurn(session.sessionId, {
         role: "assistant",
         text: fullResponse,
-        engine: session.activeEngine,
+        engine,
       });
 
-      session.lastEngine = session.activeEngine;
+      // The engine that ran the turn: if the user picked another one meanwhile, that one still needs the handover
+      session.lastEngine = engine;
       await this.sessionManager.flush(msg.chatId);
       this.memoryAuto?.noteTurn(session);
       // The agent may have said everything through the send-message API and ends the turn without a reply
@@ -1954,7 +2053,7 @@ export class BotInstance {
       }
       await tracker.finish(reply || "(Task completed)", buttons, { footer: this.contextFooter(session) });
     } catch (err) {
-      tracker.stop();
+      await tracker.discard();
       this.log.error({ error: err }, "Error processing turn");
       await channel.send({
         chatId: msg.chatId,
@@ -1973,7 +2072,7 @@ export class BotInstance {
     return context ? formatContextUsage(context) : undefined;
   }
 
-  private checkAccess(msg: InboundMessage) {
+  private checkAccess(msg: Pick<InboundMessage, "senderId" | "chatId" | "isGroup">) {
     return checkAccess({
       senderId: msg.senderId,
       chatId: msg.chatId,

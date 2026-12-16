@@ -1,5 +1,4 @@
 const DISCORD_SPLIT_LIMIT = 1900;
-const FENCE_RE = /^\s*```(\S*)/;
 const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 const HORIZONTAL_RULE_RE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 
@@ -11,16 +10,13 @@ const HORIZONTAL_RULE_RE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 export function formatForDiscord(text: string): string {
   const lines = text.split("\n");
   const out: string[] = [];
-  let inFence = false;
+  let fence: string | null = null;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
-    if (FENCE_RE.test(line)) {
-      inFence = !inFence;
-      out.push(line);
-      continue;
-    }
-    if (inFence) {
+    const inFence = fence !== null;
+    fence = fenceAfter(line, fence);
+    if (inFence || fence !== null || line.includes("```")) {
       out.push(line);
       continue;
     }
@@ -100,6 +96,8 @@ export function splitDiscordText(text: string, limit = DISCORD_SPLIT_LIMIT): str
     }
     if (splitIdx === -1 || splitIdx < limit / 2) {
       splitIdx = limit;
+      // Not between the two halves of an emoji
+      if (/[\uD800-\uDBFF]/.test(remaining[splitIdx - 1])) splitIdx--;
     }
     let chunk = remaining.slice(0, splitIdx);
     const rest = remaining.slice(splitIdx);
@@ -117,12 +115,17 @@ export function splitDiscordText(text: string, limit = DISCORD_SPLIT_LIMIT): str
 
 /** Language of the code block left open at the end of `text`, or null if all blocks are closed. */
 function unclosedFence(text: string): string | null {
-  let open: string | null = null;
-  for (const line of text.split("\n")) {
-    const m = FENCE_RE.exec(line);
-    if (m) open = open === null ? m[1] : null;
-  }
-  return open;
+  return text.split("\n").reduce<string | null>((open, line) => fenceAfter(line, open), null);
+}
+
+/** The code block (its language) open after `line`, given the one open before it. A line may open and close one. */
+function fenceAfter(line: string, open: string | null): string | null {
+  const parts = line.split("```");
+  if (parts.length % 2 === 1) return open;
+  if (open !== null) return null;
+  // Anything else after the fence is the block's first line. Repeated on every chunk, a long one would leave no
+  // room for the rest of the text.
+  return /^([\w+#.-]{0,30})\s*$/.exec(parts[parts.length - 1])?.[1] ?? "";
 }
 
 export function prepareDiscordText(text: string): string[] {

@@ -69,26 +69,34 @@ export function parseScheduleInput(
   const hasAt = input.at !== undefined && input.at !== null && input.at !== "";
   if (hasCron && hasAt) return { error: "Specify either `cron` or `at`, not both" };
 
+  const tz = typeof input.tz === "string" && input.tz.trim() ? input.tz.trim() : defaultTz;
+  if (!isValidTimezone(tz)) return { error: `Invalid timezone: ${tz}` };
+
   if (hasCron) {
-    const tz = typeof input.tz === "string" && input.tz.trim() ? input.tz.trim() : defaultTz;
     return { schedule: { kind: "cron", expr: (input.cron as string).trim(), tz } };
   }
   if (hasAt) {
-    const at = typeof input.at === "number" ? input.at : parseDateTime(String(input.at), defaultTz);
+    const at = typeof input.at === "number" ? input.at : parseDateTime(String(input.at), tz);
     if (!Number.isFinite(at)) return { error: `Invalid \`at\` time: ${String(input.at)}` };
     return { schedule: { kind: "at", at } };
   }
   return { error: "Missing schedule: provide `cron` (e.g. \"0 8 * * *\") or `at` (ISO 8601 time)" };
 }
 
-const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2}))?$/;
+const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
 
-/** Parses an ISO 8601 time; a wall-clock time without offset ("2026-10-04 09:00") is read in `tz`. */
+/**
+ * Parses an ISO 8601 time; a wall-clock time without offset ("2026-10-04 09:00") is read in `tz`, and a date alone as
+ * its midnight. NaN for times that do not exist, such as 31 February.
+ */
 export function parseDateTime(text: string, tz: string): number {
   const m = NAIVE_DATETIME_RE.exec(text.trim());
   if (!m) return Date.parse(text);
   const [y, mo, d, h, mi, sec] = m.slice(1).map((v) => Number(v ?? 0));
   const asUtc = Date.UTC(y, mo - 1, d, h, mi, sec);
+  // Date.UTC rolls 02-31 over to 3 March and 25:00 to the next day
+  const check = new Date(asUtc);
+  if (check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d || check.getUTCHours() !== h || mi > 59 || sec > 59) return NaN;
   // Second pass corrects the offset when the first guess lands on the other side of a DST change
   const guess = asUtc - tzOffsetMs(asUtc, tz);
   return asUtc - tzOffsetMs(guess, tz);

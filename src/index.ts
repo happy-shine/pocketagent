@@ -7,11 +7,12 @@ net.setDefaultAutoSelectFamily(false);
 
 import { Command } from "commander";
 import pino from "pino";
-import { loadConfig, resolveBots, resolveDataDir, syncPairingToConfig } from "./config/loader.js";
+import { defaultConfigPath, loadConfig, resolveBots, resolveDataDir, syncPairingToConfig } from "./config/loader.js";
 import type { GatewayConfig } from "./config/types.js";
 import { Gateway } from "./gateway/gateway.js";
 import { PairingManager } from "./auth/pairing.js";
 import { SkillRegistry } from "./skills/index.js";
+import { startedAfter } from "./util/process.js";
 import { spawn, spawnSync } from "node:child_process";
 import {
   writeFileSync,
@@ -34,8 +35,7 @@ program
 
 function getDataDir(configPath?: string): string {
   try {
-    const config = loadConfig(configPath);
-    return resolve(config.gateway.dataDir.replace(/^~/, process.env.HOME ?? ""));
+    return resolveDataDir(loadConfig(configPath));
   } catch {
     return resolve(process.env.HOME ?? "~", ".pocketagent");
   }
@@ -61,7 +61,8 @@ function getRunningPid(dataDir: string): number | null {
   if (!existsSync(lockPath)) return null;
   try {
     const lockData = JSON.parse(readFileSync(lockPath, "utf-8"));
-    if (isPidRunning(lockData.pid)) return lockData.pid;
+    // A lock left behind by a crash or reboot may name a PID that some other program has by now
+    if (isPidRunning(lockData.pid) && !startedAfter(lockData.pid, lockData.startedAt)) return lockData.pid;
     try { unlinkSync(lockPath); } catch {}
     return null;
   } catch {
@@ -120,21 +121,39 @@ async function startForeground(opts: { config?: string }): Promise<void> {
         : undefined,
   });
 
-  const gateway = new Gateway(config, log, opts.config);
+  const gateway = new Gateway(config, log, opts.config ?? defaultConfigPath());
 
-  const cleanup = async () => {
-    console.log("\nShutting down PocketAgent Gateway...");
+  let shuttingDown = false;
+  // The lock goes last, so that no second gateway starts while this one still holds the port and its bots
+  const shutdown = async (exitCode: number, timeoutMs: number) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    try {
+      await Promise.race([gateway.stop(), new Promise((resolve) => setTimeout(resolve, timeoutMs))]);
+    } catch (err) {
+      console.error("Error while shutting down:", err);
+    }
     try { unlinkSync(lockPath); } catch {}
-    await gateway.stop();
-    process.exit(0);
+    process.exit(exitCode);
+  };
+  const onSignal = () => {
+    console.log("\nShutting down PocketAgent Gateway...");
+    void shutdown(0, 4500); // `pa stop` kills the process after 5 s
   };
 
-  process.on("SIGINT", cleanup);
-  process.on("SIGTERM", cleanup);
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  // Whoever read the output is gone (a closed terminal, `| head`); the gateway goes on without it
+  for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
   process.on("uncaughtException", (err) => {
-    try { unlinkSync(lockPath); } catch {}
+    if (shuttingDown) return;
     console.error("Uncaught exception:", err);
-    process.exit(1);
+    // Also ends the engine processes, which would otherwise be left running
+    void shutdown(1, 3000);
+  });
+  // One failed background call (a chat API request, say) is no reason to take every bot down
+  process.on("unhandledRejection", (reason) => {
+    log.error({ err: reason instanceof Error ? reason : new Error(String(reason)) }, "Unhandled promise rejection");
   });
 
   try {
@@ -149,7 +168,12 @@ async function startForeground(opts: { config?: string }): Promise<void> {
     log.warn({ error: err instanceof Error ? err.message : String(err) }, "Failed to synchronize custom skills");
   }
 
-  await gateway.start();
+  try {
+    await gateway.start();
+  } catch (err) {
+    console.error(`Could not start the gateway: ${err instanceof Error ? err.message : String(err)}`);
+    await shutdown(1, 3000);
+  }
   if (process.send) {
     process.send({ type: "ready" });
     process.disconnect?.();
@@ -436,7 +460,7 @@ program
       }
 
       if (approvedSenderId) {
-        const cfgPath = opts.config ?? join(dataDir, "config.yaml");
+        const cfgPath = opts.config ?? defaultConfigPath();
         const synced = syncPairingToConfig(cfgPath, approvedBotName!, approvedSenderId, approvedChatId);
         console.log(`Approved pairing code ${code} for user ${approvedSenderId} (bot: ${approvedBotName})`);
         if (synced) {

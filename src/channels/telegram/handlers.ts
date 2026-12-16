@@ -4,6 +4,8 @@ import type { Logger } from "pino";
 import type { MessageStore } from "../../sessions/message-store.js";
 
 interface MediaBuffer {
+  startedAt: number;
+  flush: () => void;
   messages: Array<{ msg: InboundMessage; attachments: Attachment[] }>;
   timer: ReturnType<typeof setTimeout>;
   text: string | null;
@@ -14,7 +16,24 @@ function videoAttachment(video: { file_id: string; file_name?: string; mime_type
   return { type: "video", fileId: video.file_id, fileName: video.file_name, mimeType: video.mime_type };
 }
 
+// Items of an album arrive one by one; it is complete when none has come for a while
 const MEDIA_GROUP_WAIT_MS = 500;
+const MEDIA_GROUP_MAX_WAIT_MS = 5000;
+// Callback data of reply buttons whose label does not fit there (see choiceKeyboard)
+const PICK_PREFIX = "pick";
+
+/**
+ * Buttons that answer with their own label. Callback data is limited to 64 bytes, about 21 Chinese characters, so a
+ * longer label is looked up from the pressed button; likewise one that looks like a bot menu's "model:opus".
+ */
+export function choiceKeyboard(labels: string[]): Array<Array<{ text: string; callback_data: string }>> {
+  const buttons = labels.map((text, i) => ({
+    text,
+    callback_data: Buffer.byteLength(text) > 64 || text.includes(":") ? `${PICK_PREFIX}:${i}` : text,
+  }));
+  // Side by side, long labels would be cut to a few characters on a phone
+  return labels.join("").length > 40 ? buttons.map((b) => [b]) : [buttons];
+}
 
 const callbackHandlers = new Map<string, (ctx: Context) => Promise<void>>();
 
@@ -57,9 +76,7 @@ export function registerHandlers(
     bot.command(cmd, (ctx) => {
       const msg = contextToInbound(ctx);
       if (!msg) return;
-      const text = ctx.message?.text ?? "";
-      const spaceIdx = text.indexOf(" ");
-      msg.text = spaceIdx > 0 ? text.slice(spaceIdx + 1).trim() : "";
+      msg.text = (ctx.message?.text ?? "").replace(/^\S+\s*/, "").trim();
       handler(msg).catch((err: unknown) => {
         log.error({ error: err instanceof Error ? err.message : String(err), cmd }, "Command handler failed");
       });
@@ -67,7 +84,9 @@ export function registerHandlers(
   }
 
   bot.on("message:text", (ctx) => {
-    if (ctx.message.text.startsWith("/")) return;
+    // The bot's own commands were handled above; "/etc/hosts is wrong" is a message
+    const addressee = /^\/\w+@(\w+)/.exec(ctx.message.text)?.[1];
+    if (addressee && addressee.toLowerCase() !== ctx.me?.username?.toLowerCase()) return;
     if (!messageHandler) return;
     const msg = contextToInbound(ctx);
     if (!msg) return;
@@ -123,22 +142,33 @@ export function registerHandlers(
   });
 
   bot.on("callback_query:data", async (ctx) => {
-    const data = ctx.callbackQuery.data;
+    let data = ctx.callbackQuery.data;
     if (!data) return;
+    // Fails for a press from a while ago, which still counts
+    const answer = () => ctx.answerCallbackQuery().catch((err: unknown) => {
+      log.debug({ error: err instanceof Error ? err.message : String(err) }, "Could not answer callback query");
+    });
 
     const prefix = data.split(":")[0];
     const systemHandler = adapterCallbackHandlers?.get(prefix) ?? callbackHandlers.get(prefix);
     if (systemHandler) {
-      await ctx.answerCallbackQuery();
+      await answer();
       await systemHandler(ctx);
       return;
     }
 
     if (!messageHandler) return;
-    await ctx.answerCallbackQuery();
+    await answer();
+
+    const orig = ctx.callbackQuery.message;
+    if (prefix === PICK_PREFIX) {
+      const keyboard = orig && "reply_markup" in orig ? orig.reply_markup?.inline_keyboard : undefined;
+      const picked = keyboard?.flat().find((b) => "callback_data" in b && b.callback_data === data);
+      if (!picked) return;
+      data = picked.text;
+    }
 
     try {
-      const orig = ctx.callbackQuery.message;
       if (orig && "text" in orig) {
         await ctx.editMessageText(orig.text + `\n\n→ ${data}`, {
           reply_markup: { inline_keyboard: [] },
@@ -159,6 +189,9 @@ export function registerHandlers(
       text: data,
       isGroup: chat.type === "group" || chat.type === "supergroup",
       timestamp: Math.floor(Date.now() / 1000),
+      threadId: orig && "is_topic_message" in orig && orig.is_topic_message && orig.message_thread_id
+        ? String(orig.message_thread_id)
+        : undefined,
       raw: ctx.callbackQuery,
     };
 
@@ -296,7 +329,9 @@ export function checkGroupMention(
 ): string | null {
   const botUsername = ctx.me?.username;
   const isReplyToBot = ctx.message?.reply_to_message?.from?.id === ctx.me?.id;
-  const isMentioned = botUsername && text.includes(`@${botUsername}`);
+  // Not @mybot2 when the bot is @mybot
+  const mention = new RegExp(`@${botUsername}(?!\\w)`, "gi");
+  const isMentioned = Boolean(botUsername) && mention.test(text);
   const matchedTrigger = triggerWords?.some((word) => {
     const trimmed = word.trim();
     return trimmed.length > 0 && text.toLowerCase().includes(trimmed.toLowerCase());
@@ -304,10 +339,7 @@ export function checkGroupMention(
 
   if (!isMentioned && !isReplyToBot && !matchedTrigger) return null;
 
-  if (isMentioned && botUsername) {
-    return text.replace(new RegExp(`@${botUsername}`, "gi"), "").trim();
-  }
-  return text;
+  return isMentioned ? text.replace(mention, "").trim() : text;
 }
 
 function bufferMediaGroup(
@@ -325,13 +357,17 @@ function bufferMediaGroup(
   if (existing) {
     existing.messages.push({ msg, attachments });
     if (text !== null && !existing.text) existing.text = text;
+    clearTimeout(existing.timer);
+    const left = existing.startedAt + MEDIA_GROUP_MAX_WAIT_MS - Date.now();
+    existing.timer = setTimeout(existing.flush, Math.max(0, Math.min(MEDIA_GROUP_WAIT_MS, left)));
     return;
   }
 
   const buffer: MediaBuffer = {
+    startedAt: Date.now(),
     messages: [{ msg, attachments }],
     text,
-    timer: setTimeout(() => {
+    flush: () => {
       mediaGroupBuffers.delete(key);
       const buf = buffer;
       if (buf.messages.length === 0) return;
@@ -344,7 +380,8 @@ function bufferMediaGroup(
       handler(base).catch((err: unknown) => {
         log.error({ error: err instanceof Error ? err.message : String(err) }, "Media group handler failed");
       });
-    }, MEDIA_GROUP_WAIT_MS),
+    },
+    timer: setTimeout(() => buffer.flush(), MEDIA_GROUP_WAIT_MS),
   };
 
   mediaGroupBuffers.set(key, buffer);

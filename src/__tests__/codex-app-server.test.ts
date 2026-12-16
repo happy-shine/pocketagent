@@ -1,0 +1,187 @@
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import pino from "pino";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { CodexEngineAdapter } from "../engines/codex/adapter.js";
+import { appServerExtraArgs, codexConfigFingerprint } from "../engines/codex/app-server.js";
+import type { EngineEvent, EngineRuntimeConfig } from "../engines/types.js";
+import type { Session } from "../sessions/types.js";
+
+// Stands in for the Codex CLI: logs every start and request, and acts by the text of the message
+const FAKE_CODEX = `#!/usr/bin/env node
+const fs = require("node:fs");
+const log = (o) => fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify(o) + "\\n");
+const out = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+const mode = fs.readFileSync(process.env.FAKE_LOG + ".mode", "utf-8");
+const args = process.argv.slice(2);
+const server = args[0] === "app-server";
+log({ start: server ? "app-server" : "exec", args });
+if (!server) {
+  process.stdin.resume().on("end", () => {
+    out({ type: "thread.started", thread_id: "exec-thread" });
+    out({ type: "item.completed", item: { type: "agent_message", text: "from exec" } });
+    out({ type: "turn.completed" });
+  });
+} else if (mode === "old") {
+  console.error("error: unrecognized subcommand 'app-server'");
+  process.exit(2);
+} else {
+  let thread, turn = 0;
+  const note = (method, params) => out({ method, params: { threadId: thread, turnId: "turn-" + turn, ...params } });
+  const done = (status, error = null) => note("turn/completed", { turn: { id: "turn-" + turn, status, error } });
+  const say = (text) => note("item/completed", { item: { type: "agentMessage", id: "m", text } });
+  require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+    const { id, method, params, result } = JSON.parse(line);
+    log({ method, params, result });
+    if (!method) { say("approval " + result.decision); return done("completed"); }
+    if (id === undefined) return;
+    if (method === "thread/resume" && params.threadId === "gone") return out({ id, error: { message: "no rollout found for thread id gone" } });
+    if (method === "thread/start") thread = "thread-new";
+    if (method === "thread/resume") thread = params.threadId;
+    if (method === "turn/start") turn++;
+    out({ id, result: method === "thread/start" ? { thread: { id: thread } } : method === "turn/start" ? { turn: { id: "turn-" + turn } } : method === "config/read" ? { config: { model: "configured" } } : {} });
+    if (method === "turn/interrupt") return done("interrupted");
+    if (method !== "turn/start") return;
+    note("turn/started", {});
+    // A first message comes after the instructions
+    const text = params.input[0].text.split("\\n").at(-1);
+    if (/hang/.test(text)) return;
+    if (/crash/.test(text)) { console.error("out of memory"); process.exit(3); }
+    if (/fail/.test(text)) return done("failed", { message: "stream disconnected", additionalDetails: "tls handshake eof" });
+    if (/approve/.test(text)) return out({ id: 900, method: "item/commandExecution/requestApproval", params: { threadId: thread } });
+    note("error", { willRetry: true, error: { message: "Reconnecting... 2/5", additionalDetails: "websocket closed by server" } });
+    note("item/started", { item: { type: "commandExecution", id: "c", command: "ls" } });
+    note("item/completed", { threadId: "subagent", item: { type: "agentMessage", id: "s", text: "not for the chat" } });
+    note("thread/tokenUsage/updated", { turnId: "an earlier turn", tokenUsage: { last: { outputTokens: 1000 } } });
+    note("thread/tokenUsage/updated", { tokenUsage: { last: { outputTokens: 5 } } });
+    say("answer " + turn);
+    done("completed");
+  });
+}
+`;
+
+describe.skipIf(process.platform === "win32")("Codex app-server", () => {
+  let dir: string;
+  let adapter: CodexEngineAdapter;
+  let session: Session;
+  const saved = { log: process.env.FAKE_LOG, home: process.env.CODEX_HOME };
+
+  const config = (over: Partial<EngineRuntimeConfig> = {}): EngineRuntimeConfig => ({
+    type: "codex", binary: join(dir, "codex"), extraArgs: [], agentsDir: join(dir, "agents"), workspaceDir: join(dir, "ws"),
+    apiPort: 0, maxProcesses: 2, idleTimeoutMs: 60000,
+    codex: { sandbox: "danger-full-access", approvalPolicy: "never", appServer: true },
+    ...over,
+  });
+  const create = (over?: Partial<EngineRuntimeConfig>) => new CodexEngineAdapter(config(over), pino({ level: "silent" }));
+  const newSession = (sessionId: string) =>
+    ({ sessionId, chatId: sessionId, channelType: "telegram", activeEngine: "codex", turns: [] }) as unknown as Session;
+  const send = async (text: string, to = session) => {
+    const events: EngineEvent[] = [];
+    for await (const event of adapter.sendMessage(to, text, "bot")) events.push(event);
+    return events;
+  };
+  const logged = () => readFileSync(process.env.FAKE_LOG!, "utf-8").trim().split("\n").map((l) => JSON.parse(l));
+  const starts = () => logged().filter((l) => l.start).map((l) => l.start);
+  const last = (method: string) => logged().filter((l) => l.method === method).at(-1)?.params;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "pa-codex-server-"));
+    writeFileSync(join(dir, "codex"), FAKE_CODEX);
+    chmodSync(join(dir, "codex"), 0o755);
+    process.env.FAKE_LOG = join(dir, "log");
+    process.env.CODEX_HOME = dir;
+    writeFileSync(join(dir, "log.mode"), "");
+    adapter = create();
+    session = newSession("s");
+  });
+
+  afterEach(async () => {
+    await adapter.shutdown();
+    for (const [key, value] of [["FAKE_LOG", saved.log], ["CODEX_HOME", saved.home]] as const) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it("answers every message of a conversation from one process", async () => {
+    expect(await send("one")).toEqual([
+      { type: "session_started", sessionId: "thread-new" },
+      { type: "tool_started", name: "Bash", detail: "ls" },
+      { type: "text", text: "answer 1" },
+      { type: "result", isError: false },
+    ]);
+    expect((await send("two")).at(-2)).toEqual({ type: "text", text: "answer 2" });
+    expect(starts()).toEqual(["app-server"]);
+    expect(session.usage?.outputTokens).toBe(10);
+  });
+
+  it("resumes the thread in a new process when the model, the configuration or the sign-in changed", async () => {
+    await send("one");
+    session.engineModels = { codex: "other" };
+    await send("two");
+    expect(last("thread/resume")).toMatchObject({ threadId: "thread-new", model: "other" });
+    expect(last("turn/start").model).toBe("other");
+    session.engineModels = {};
+    await send("three");
+    expect(last("turn/start").model).toBe("configured");
+    writeFileSync(join(dir, "auth.json"), "{}");
+    await send("four");
+    expect(starts()).toHaveLength(4);
+  });
+
+  it("starts a new thread when the old one is gone", async () => {
+    session.codexSessionId = "gone";
+    expect((await send("hello")).at(-1)).toEqual({ type: "result", isError: false });
+    expect(session.codexSessionId).toBe("thread-new");
+  });
+
+  it("stops a running turn, and leaves no process behind", async () => {
+    const turn = send("hang");
+    await expect.poll(() => logged().some((l) => l.method === "turn/start")).toBe(true);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(adapter.sendControl("s", { subtype: "interrupt" })).toBe(true);
+    expect((await turn).at(-1)).toEqual({ type: "result", result: "(Interrupted)", isError: false });
+    expect((await send("again")).at(-1)).toEqual({ type: "result", isError: false });
+    expect(starts()).toHaveLength(2);
+  });
+
+  it("reports a failed turn and a crash with their reason, then works again", async () => {
+    expect((await send("fail")).at(-1)).toEqual({ type: "result", isError: true, result: "stream disconnected (tls handshake eof)" });
+    expect((await send("crash")).at(-1)).toMatchObject({ isError: true, result: expect.stringMatching(/code 3.*out of memory/s) });
+    expect((await send("fine")).at(-1)).toEqual({ type: "result", isError: false });
+  });
+
+  it("declines approvals, which nobody could give", async () => {
+    expect((await send("approve")).at(-2)).toEqual({ type: "text", text: "approval decline" });
+  });
+
+  it("uses codex exec with a CLI or an option the app-server does not support", async () => {
+    writeFileSync(join(dir, "log.mode"), "old");
+    expect((await send("one")).at(-2)).toEqual({ type: "text", text: "from exec" });
+    await send("two");
+    expect(starts()).toEqual(["app-server", "exec", "exec"]);
+    expect(appServerExtraArgs(["-c", "a=1", "--enable=x"])).toEqual(["-c", "a=1", "--enable=x"]);
+    expect(appServerExtraArgs(["--profile", "work"])).toBeUndefined();
+  });
+
+  it("ends the process of a conversation that is idle or makes room for another", async () => {
+    await adapter.shutdown();
+    adapter = create({ maxProcesses: 1, idleTimeoutMs: 300 });
+    await send("one");
+    const first = adapter.acquire(session, "bot").process!;
+    await send("two", newSession("other"));
+    await expect.poll(() => first.exitCode ?? first.signalCode).not.toBeNull();
+    await expect.poll(() => adapter.getRunningCount()).toBe(0);
+  });
+
+  it("ignores the project entries Codex adds to its own configuration", () => {
+    writeFileSync(join(dir, "config.toml"), 'model = "a"\n\n[tui]\nx = 1\n');
+    const before = codexConfigFingerprint(dir);
+    writeFileSync(join(dir, "config.toml"), 'model = "a"\n\n[projects."/a"]\ntrust_level = "trusted"\n\n[tui]\nx = 1\n');
+    expect(codexConfigFingerprint(dir)).toBe(before);
+    writeFileSync(join(dir, "config.toml"), 'model = "b"\n\n[tui]\nx = 1\n');
+    expect(codexConfigFingerprint(dir)).not.toBe(before);
+  });
+});

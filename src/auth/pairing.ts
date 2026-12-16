@@ -1,3 +1,4 @@
+import { randomInt } from "node:crypto";
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from "node:fs";
 import { dirname } from "node:path";
 import type { PairingRequest } from "./types.js";
@@ -9,7 +10,7 @@ const CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 function generateCode(): string {
   let code = "";
   for (let i = 0; i < 8; i++) {
-    code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+    code += CODE_ALPHABET[randomInt(CODE_ALPHABET.length)];
   }
   return code;
 }
@@ -37,7 +38,8 @@ export class PairingManager {
   challenge(senderId: string, senderName: string, channelType: string, chatId: string): PairingRequest {
     this.load();
     this.cleanup();
-    const existing = this.requests.find((r) => r.senderId === senderId && r.channelType === channelType);
+    // Per chat: approving a code also opens its chat, so a group must not answer with the code of a direct chat
+    const existing = this.requests.find((r) => r.senderId === senderId && r.channelType === channelType && r.chatId === chatId);
     if (existing) return existing;
     if (this.requests.length >= MAX_PENDING) {
       this.requests.sort((a, b) => a.createdAt - b.createdAt);

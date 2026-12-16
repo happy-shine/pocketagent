@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readJsonFile } from "../util/json-file.js";
 import type { BackgroundJob } from "./types.js";
 
 export interface JobStoreData {
@@ -19,16 +20,11 @@ export class JobStore {
   }
 
   load(): JobStoreData {
-    if (!existsSync(this.path)) return { seqs: {}, jobs: [] };
-    try {
-      const data = JSON.parse(readFileSync(this.path, "utf-8")) as Partial<JobStoreData>;
-      return {
-        seqs: data.seqs && typeof data.seqs === "object" ? data.seqs : {},
-        jobs: Array.isArray(data.jobs) ? data.jobs : [],
-      };
-    } catch {
-      return { seqs: {}, jobs: [] };
-    }
+    const data = readJsonFile<Partial<JobStoreData>>(this.path);
+    return {
+      seqs: data?.seqs && typeof data.seqs === "object" ? data.seqs : {},
+      jobs: Array.isArray(data?.jobs) ? data.jobs : [],
+    };
   }
 
   save(data: JobStoreData): void {

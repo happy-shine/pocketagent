@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { readJsonFile } from "../util/json-file.js";
 import type { CronJob, CronRunRecord } from "./types.js";
 
 const MAX_RUNS_PER_JOB = 100;
@@ -19,13 +20,8 @@ export class CronStore {
   }
 
   loadJobs(): CronJob[] {
-    if (!existsSync(this.jobsPath)) return [];
-    try {
-      const data = JSON.parse(readFileSync(this.jobsPath, "utf-8")) as Partial<JobsFile>;
-      return Array.isArray(data.jobs) ? data.jobs : [];
-    } catch {
-      return [];
-    }
+    const data = readJsonFile<Partial<JobsFile>>(this.jobsPath);
+    return Array.isArray(data?.jobs) ? data.jobs : [];
   }
 
   saveJobs(jobs: CronJob[]): void {

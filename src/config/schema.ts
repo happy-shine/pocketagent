@@ -40,6 +40,8 @@ const discordChannelSchema = z.object({
 
 const gatewaySchema = z.object({
   port: z.number().int().positive().default(18790),
+  // Host names besides localhost the dashboard may be opened under, e.g. behind a reverse proxy or Tailscale Serve
+  allowedHosts: z.array(z.string()).default([]),
   proxy: z.string().url().optional(),
   dataDir: z.string().default("~/.pocketagent"),
   logLevel: z.enum(["debug", "info", "warn", "error"]).default("info"),
@@ -60,6 +62,8 @@ const codexEngineSchema = z.object({
   effort: z.string().optional(),
   sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).default("danger-full-access"),
   approvalPolicy: z.enum(["untrusted", "on-request", "never"]).default("never"),
+  // One Codex process per conversation, which keeps its connection between messages; false starts one per message
+  appServer: z.boolean().default(true),
   extraArgs: z.array(z.string()).default([]),
   customModels: z.array(customModelSchema).default([]),
 });

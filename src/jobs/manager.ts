@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Logger } from "pino";
+import { startedAfter } from "../util/process.js";
 import { readLastLogLine, readLogTail } from "./log.js";
 import type { JobStore } from "./store.js";
 import { isJobActive, type BackgroundJob, type JobCallbackState, type JobInput, type JobSettings, type JobStatus } from "./types.js";
@@ -35,10 +36,16 @@ function pidAlive(pid: number): boolean {
 function signalGroup(pid: number, signal: NodeJS.Signals): void {
   try {
     process.kill(-pid, signal);
+  } catch {}
+}
+
+/** Whether anything the job started is still running, even if the shell that started it is gone. */
+function groupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
   } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {}
+    return false;
   }
 }
 
@@ -54,6 +61,8 @@ export class JobManager {
   private timer?: ReturnType<typeof setInterval>;
   private started = false;
   private log: Logger;
+  // Jobs whose result is being reported right now
+  private notifying = new Set<string>();
 
   constructor(private opts: JobManagerOptions) {
     this.log = opts.log.child({ module: "jobs" });
@@ -66,7 +75,12 @@ export class JobManager {
     this.started = true;
     for (const job of this.jobs.values()) {
       // Jobs that kept running while the gateway was down, or ended meanwhile
-      if (job.status === "running") this.check(job);
+      if (job.status === "running") {
+        this.disownReusedPid(job);
+        // Stopped just before the gateway went down: finish the job off
+        if (job.stopReason) this.terminate(job, job.stopReason);
+        this.check(job);
+      }
       // Results whose follow-up was cut off by a restart
       else if (job.callback === "pending") this.notify(job);
     }
@@ -84,6 +98,14 @@ export class JobManager {
 
   refresh(): void {
     this.pump();
+  }
+
+  /** Reports results that could not be reported before, because the bot was not connected. */
+  retryPending(botId: string): void {
+    if (!this.started) return;
+    for (const job of this.list({ botId })) {
+      if (!isJobActive(job) && job.callback === "pending") this.notify(job);
+    }
   }
 
   settings(): JobSettings {
@@ -229,6 +251,8 @@ export class JobManager {
     if (!settings.enabled) return;
     let running = this.list().filter((j) => j.status === "running");
     for (const job of this.list().filter((j) => j.status === "queued")) {
+      // Started already by a nested pump(), if the job before it ended at once
+      if (job.status !== "queued") continue;
       if (running.length >= settings.maxConcurrent) break;
       if (running.filter((j) => j.botId === job.botId && j.chatId === job.chatId).length >= settings.maxPerChat) continue;
       this.launch(job);
@@ -274,7 +298,16 @@ export class JobManager {
     }
   }
 
+  /** After a reboot the saved PID may belong to some other program; the job itself is gone then. */
+  private disownReusedPid(job: BackgroundJob): void {
+    if (job.pid && pidAlive(job.pid) && startedAfter(job.pid, job.startedAt)) {
+      this.log.warn({ jobId: job.id, pid: job.pid }, "Background job's PID now belongs to another process");
+      job.pid = undefined;
+    }
+  }
+
   private terminate(job: BackgroundJob, reason: "cancelled" | "timeout"): void {
+    this.disownReusedPid(job);
     job.stopReason = reason;
     this.persist();
     const pid = job.pid;
@@ -282,7 +315,7 @@ export class JobManager {
     this.log.info({ jobId: job.id, pid, reason }, "Stopping background job");
     signalGroup(pid, "SIGTERM");
     setTimeout(() => {
-      if (pidAlive(pid)) signalGroup(pid, "SIGKILL");
+      if (groupAlive(pid)) signalGroup(pid, "SIGKILL");
       this.check(job);
     }, KILL_GRACE_MS).unref();
   }
@@ -290,6 +323,8 @@ export class JobManager {
   /** Finishes a running job whose process has exited. */
   private check(job: BackgroundJob): void {
     if (!this.started || job.status !== "running") return;
+    // The shell ends on the first signal; what it started may take longer, or ignore it until the SIGKILL
+    if (job.stopReason && job.pid && groupAlive(job.pid)) return;
     const exitPath = this.opts.store.exitCodePath(job.id);
     if (existsSync(exitPath)) {
       const code = Number.parseInt(readFileSync(exitPath, "utf-8").trim(), 10);
@@ -324,6 +359,8 @@ export class JobManager {
   }
 
   private notify(job: BackgroundJob): void {
+    if (this.notifying.has(job.id)) return;
+    this.notifying.add(job.id);
     this.opts
       .onFinish(job)
       .then((state) => {
@@ -333,7 +370,10 @@ export class JobManager {
         job.callback = "failed";
         this.log.warn({ error: err, jobId: job.id }, "Failed to report background job result");
       })
-      .finally(() => this.persist());
+      .finally(() => {
+        this.notifying.delete(job.id);
+        this.persist();
+      });
   }
 
   /** Keeps every active job plus the most recent finished ones. */

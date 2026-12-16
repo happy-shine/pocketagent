@@ -621,7 +621,7 @@ export function dashboardClient() {
     return `<button class="sw${on ? " on" : ""}" data-act="swPath" data-path="${esc(path)}" data-on="${on ? 1 : 0}" aria-pressed="${on}"></button>`;
   }
   const POLICIES = () => [
-    ["pairing", L("配对", "Pairing"), L("陌生人会收到 6 位码，在「安全与配对」批准后才能使用", "Strangers get a 6-digit code to approve here")],
+    ["pairing", L("配对", "Pairing"), L("陌生人会收到 8 位码，在「安全与配对」批准后才能使用", "Strangers get an 8-character code to approve here")],
     ["allowlist", L("白名单", "Allowlist"), L("只回复授权列表里的用户和群组", "Only answers listed users and groups")],
     ["open", L("开放", "Open"), L("任何人都能使用，会消耗你的 CLI 额度", "Anyone can use it, on your CLI quota")],
     ["disabled", L("关闭", "Disabled"), L("完全不响应", "Does not respond")],
@@ -973,7 +973,8 @@ export function dashboardClient() {
       const dd = dayDiff(j.state.nextRunAt, S.cronTz);
       return `<a class="up" href="#/cron/${enc(j.id)}"><div class="up-t">${hhmm(p)}<small>${dd === 0 ? L("今天", "Today") : dd === 1 ? L("明天", "Tomorrow") : p.m + "/" + p.d}</small></div><div class="up-l"><span class="dot ${cronFailed(j) ? "err" : "ok"}"></span></div><div class="up-n"><b>${esc(j.name)}</b><span>${esc(chatText(j.botId, j.chatId, j.channelType))} · ${esc(botName(j.botId))}</span></div></a>`;
     });
-    const botRows = bots.map((b) => `<a class="br" href="#/bots">${chn(b.channel)}<b>${esc(b.name)}</b><span class="muted ell">${b.username ? (b.channel === "discord" ? "" : "@") + esc(String(b.username).replace(/^@/, "")) : ""}</span><div class="r">${eng(b.engine)}</div></a>`);
+    const botRows = bots.map((b) => `<a class="br" href="#/bots">${chn(b.channel)}<b>${esc(b.name)}</b><span class="muted ell">${b.status === "error" ? L("未连接，后台重试中", "Not connected, retrying") : b.username ? (b.channel === "discord" ? "" : "@") + esc(String(b.username).replace(/^@/, "")) : ""}</span><div class="r">${eng(b.engine)}</div></a>`);
+    const onlineBots = bots.filter((b) => b.status === "online").length;
     const engTiles = ENGINES.map((e) => {
       const cap = S.caps[e];
       const n = (cap && cap.models && cap.models.length) || 0;
@@ -982,13 +983,13 @@ export function dashboardClient() {
     });
 
     const de = defaultEngine();
-    const head = `<div class="ph"><div><h1>${L("概览", "Overview")}</h1><p>${S.loaded.status ? L(`${bots.length} 个 Bot 在线 · 默认引擎 `, `${bots.length} bots online · default engine `) + eng(de) + L(" · 网关已运行 ", " · up ") + `<span data-uptime-long>${uptimeText(true)}</span>` : L("正在连接网关…", "Connecting to the gateway…")}</p></div></div>`;
+    const head = `<div class="ph"><div><h1>${L("概览", "Overview")}</h1><p>${S.loaded.status ? L(`${onlineBots} 个 Bot 在线 · 默认引擎 `, `${onlineBots} bots online · default engine `) + eng(de) + L(" · 网关已运行 ", " · up ") + `<span data-uptime-long>${uptimeText(true)}</span>` : L("正在连接网关…", "Connecting to the gateway…")}</p></div></div>`;
     return {
       html: `<div class="page">${head}${attn}${stats}<div class="ovg">
         <div class="card"><div class="card-h"><h3>${L("最近对话", "Recent conversations")}</h3><div class="r"><a class="btn xs ghost" href="#/sessions">${L("全部会话", "All sessions")}${ic("right")}</a></div></div><div>${recent.join("") || `<div class="empty">${L("还没有任何对话", "No conversations yet")}</div>`}</div></div>
         <div class="ovr">
           <div class="card"><div class="card-h"><h3>${L("接下来", "Up next")}</h3><div class="r"><span class="muted" style="font-size:11.5px">${esc(S.cronTz)}</span></div></div><div style="padding:4px 0">${upcoming.join("") || `<div class="empty" style="padding:20px">${L("没有待运行的定时任务", "No upcoming tasks")}</div>`}</div></div>
-          <div class="card"><div class="card-h"><h3>Bots</h3><div class="r">${bots.length ? `<span class="pill ok">${L(`${bots.length} 在线`, `${bots.length} online`)}</span>` : ""}</div></div>${botRows.join("") || `<div class="empty" style="padding:20px">${L("还没有运行中的 Bot", "No bots running")}</div>`}</div>
+          <div class="card"><div class="card-h"><h3>Bots</h3><div class="r">${bots.length ? `<span class="pill ${onlineBots === bots.length ? "ok" : "warn"}">${L(`${onlineBots}/${bots.length} 在线`, `${onlineBots}/${bots.length} online`)}</span>` : ""}</div></div>${botRows.join("") || `<div class="empty" style="padding:20px">${L("还没有运行中的 Bot", "No bots running")}</div>`}</div>
           <div class="card"><div class="card-h"><h3>${L("引擎", "Engines")}</h3></div><div class="egrid">${engTiles.join("")}</div></div>
         </div></div></div>`,
     };
@@ -1577,7 +1578,7 @@ export function dashboardClient() {
     });
     return {
       html: `<div class="page narrow">
-        <div class="ph"><div><h1>${L("安全与配对", "Security & pairing")}</h1><p>${L("谁能和 Bot 说话。新用户第一次发消息时会拿到 6 位配对码，在这里批准后才能使用。", "Who can talk to your bots. New users get a 6-digit code on their first message; approve it here.")}</p></div></div>
+        <div class="ph"><div><h1>${L("安全与配对", "Security & pairing")}</h1><p>${L("谁能和 Bot 说话。新用户第一次发消息时会拿到 8 位配对码，在这里批准后才能使用。", "Who can talk to your bots. New users get an 8-character code on their first message; approve it here.")}</p></div></div>
         <div class="sec"><div class="sec-h"><h3>${L("待批准", "Pending")}</h3>${S.pairings.length ? `<span class="cnt">${S.pairings.length}</span>` : ""}</div>${pend.length ? `<div class="prs">${pend.join("")}</div>` : `<div class="allok"><span class="st-ic ok">${ic("check")}</span><span>${L("没有待批准的配对请求。新请求会自动出现在这里，并在侧栏提醒。", "No pending requests. New ones appear here automatically.")}</span></div>`}</div>
         <div class="sec"><div class="sec-h"><h3>${L("各 Bot 的访问策略", "Access policy per bot")}</h3><div class="r"><span class="muted" style="font-size:12px">${L("未单独设置时使用", "Default for bots without one")}</span><div style="width:130px">${selPath("auth.defaultPolicy", POLICIES().map((p) => [p[0], p[1]]), { cls: "sm" })}</div></div></div>
           <div class="card pol"><div class="th"><span>Bot</span><span>${L("私聊", "DMs")}</span><span>${L("群组 / 频道", "Groups / channels")}</span><span>${L("已授权用户", "Users")}</span><span>${L("已授权群组", "Groups")}</span><span></span></div>${rows.join("") || `<div class="empty">${L("还没有 Bot", "No bots yet")}</div>`}</div>

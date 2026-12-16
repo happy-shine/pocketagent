@@ -3,6 +3,8 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
   writeFileSync,
   lstatSync,
   symlinkSync,
@@ -12,7 +14,7 @@ import {
 } from "node:fs";
 import { join, basename, dirname, resolve } from "node:path";
 import { homedir } from "node:os";
-import { parse as parseYaml } from "yaml";
+import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
 export interface SkillInfo {
   name: string;
@@ -34,6 +36,38 @@ export interface SkillRegistryOptions {
   claudeSkillsDir?: string;
   codexSkillsDir?: string;
   grokSkillsDir?: string;
+}
+
+/** Directories (or links to some) directly in `dir` that hold a SKILL.md. */
+function skillNames(dir: string): string[] {
+  try {
+    return readdirSync(dir).filter((name) => !name.startsWith(".") && existsSync(join(dir, name, "SKILL.md")));
+  } catch {
+    return [];
+  }
+}
+
+function realPathOf(path: string): string | undefined {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function moveDir(from: string, to: string): void {
+  try {
+    renameSync(from, to);
+  } catch {
+    // On another disk
+    cpSync(from, to, { recursive: true });
+    rmSync(from, { recursive: true, force: true });
+  }
+}
+
+/** Directory name for a skill: lower case, with letters and digits of any script. */
+function toSkillDirName(name: string): string {
+  return name.trim().toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "");
 }
 
 export class SkillRegistry {
@@ -90,106 +124,90 @@ export class SkillRegistry {
    */
   sync(): SkillInfo[] {
     mkdirSync(this.hubDir, { recursive: true });
-    mkdirSync(this.agySkillsDir, { recursive: true });
-    mkdirSync(this.claudeSkillsDir, { recursive: true });
-    mkdirSync(this.codexSkillsDir, { recursive: true });
-    mkdirSync(this.grokSkillsDir, { recursive: true });
-
+    const hubReal = realpathSync.native(this.hubDir);
     const cliDirs = [
-      { type: "claude" as const, dir: this.claudeSkillsDir },
-      { type: "agy" as const, dir: this.agySkillsDir },
-      { type: "codex" as const, dir: this.codexSkillsDir },
-      { type: "grok" as const, dir: this.grokSkillsDir },
-    ];
+      { type: "claude", dir: this.claudeSkillsDir },
+      { type: "agy", dir: this.agySkillsDir },
+      { type: "codex", dir: this.codexSkillsDir },
+      { type: "grok", dir: this.grokSkillsDir },
+    ].filter(({ dir }) => {
+      try {
+        mkdirSync(dir, { recursive: true });
+        // A CLI folder that is itself a link to the hub has every skill already
+        return realpathSync.native(dir) !== hubReal;
+      } catch {
+        return false;
+      }
+    });
 
     // 1. Ingest real skill directories or external symlinks from CLI folders into Hub if missing
-    for (const { dir } of cliDirs) {
-      if (!existsSync(dir)) continue;
-      try {
-        const entries = readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (!entry.isDirectory() && !entry.isSymbolicLink()) continue;
-          if (entry.name.startsWith(".")) continue;
-
-          const srcSkillDir = join(dir, entry.name);
-          const hubSkillDir = join(this.hubDir, entry.name);
-          const hasSkillMd = existsSync(join(srcSkillDir, "SKILL.md"));
-          if (!hasSkillMd) continue;
-
-          try {
-            const stat = lstatSync(srcSkillDir);
-            let isTargetingHub = false;
-            if (stat.isSymbolicLink()) {
-              const currentTarget = resolve(dir, readlinkSync(srcSkillDir));
-              isTargetingHub = currentTarget === resolve(hubSkillDir);
+    for (const { type, dir } of cliDirs) {
+      for (const name of skillNames(dir)) {
+        const src = join(dir, name);
+        const hubSkillDir = join(this.hubDir, name);
+        try {
+          const inHub = realPathOf(hubSkillDir);
+          // Linked to the hub, or the hub links here
+          if (inHub && inHub === realPathOf(src)) continue;
+          const isLink = lstatSync(src).isSymbolicLink();
+          if (!inHub) {
+            // Copied under another name first: a copy that fails halfway must not pass for the skill
+            const partial = join(this.hubDir, `.partial-${name}`);
+            rmSync(partial, { recursive: true, force: true });
+            try {
+              cpSync(src, partial, { recursive: true, dereference: true });
+              rmSync(hubSkillDir, { force: true });
+              renameSync(partial, hubSkillDir);
+            } catch (err) {
+              rmSync(partial, { recursive: true, force: true });
+              throw err;
             }
-
-            if (!isTargetingHub) {
-              if (!existsSync(hubSkillDir)) {
-                cpSync(srcSkillDir, hubSkillDir, { recursive: true, dereference: true });
-              }
-              // Replace real directory or external symlink with symlink to Hub
-              rmSync(srcSkillDir, { recursive: true, force: true });
-              symlinkSync(hubSkillDir, srcSkillDir, "dir");
-            }
-          } catch {
-            // Ignore single skill sync error
+            rmSync(src, { recursive: true, force: true });
+          } else if (isLink) {
+            rmSync(src, { force: true });
+          } else {
+            // Another skill of the same name: the hub's is used, this one is kept aside
+            const backups = join(this.hubDir, ".replaced");
+            mkdirSync(backups, { recursive: true });
+            const kept = join(backups, `${name}-${type}-${Date.now()}`);
+            moveDir(src, kept);
+            console.warn(`Skill "${name}" of ${type} differs from the one in the hub, which is used instead. The replaced copy is in ${kept}`);
           }
+          symlinkSync(hubSkillDir, src, "dir");
+        } catch (err) {
+          console.warn(`Could not sync skill ${src}: ${err instanceof Error ? err.message : String(err)}`);
         }
-      } catch {
-        // Ignore folder read error
       }
     }
 
     // 2. Ensure all skills in hubDir are symlinked into all 4 CLI directories
-    if (existsSync(this.hubDir)) {
-      const hubEntries = readdirSync(this.hubDir, { withFileTypes: true });
-      for (const entry of hubEntries) {
-        if (entry.name.startsWith(".")) continue;
-        const hubSkillDir = join(this.hubDir, entry.name);
-        if (!existsSync(join(hubSkillDir, "SKILL.md"))) continue;
-
-        for (const { dir } of cliDirs) {
-          const targetLink = join(dir, entry.name);
-          try {
-            if (existsSync(targetLink)) {
-              const stat = lstatSync(targetLink);
-              if (stat.isSymbolicLink()) {
-                const existingTarget = resolve(dir, readlinkSync(targetLink));
-                if (existingTarget === resolve(hubSkillDir)) {
-                  continue;
-                }
-                rmSync(targetLink, { force: true });
-              } else {
-                // Real directory: remove to ensure symlink
-                rmSync(targetLink, { recursive: true, force: true });
-              }
-            }
-            symlinkSync(hubSkillDir, targetLink, "dir");
-          } catch {
-            // Ignore symlink failure
+    for (const name of skillNames(this.hubDir)) {
+      const hubSkillDir = join(this.hubDir, name);
+      for (const { dir } of cliDirs) {
+        const link = join(dir, name);
+        try {
+          const stat = lstatSync(link, { throwIfNoEntry: false });
+          if (stat) {
+            // A real directory left here could not be ingested (see above); it stays as it is
+            if (!stat.isSymbolicLink() || realPathOf(link) === realPathOf(hubSkillDir)) continue;
+            rmSync(link, { force: true });
           }
+          symlinkSync(hubSkillDir, link, "dir");
+        } catch {
+          // Ignore symlink failure
         }
       }
     }
 
-    // 3. Clean up dangling symlinks in CLI dirs that point to non-existent skills
+    // 3. Clean up links to skills that are no longer in the hub. Links elsewhere are the user's: their target may
+    // only be missing for now, e.g. on a disk that is not mounted.
     for (const { dir } of cliDirs) {
-      if (!existsSync(dir)) continue;
       try {
-        const entries = readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          if (entry.name.startsWith(".")) continue;
-          const targetLink = join(dir, entry.name);
-          try {
-            const stat = lstatSync(targetLink);
-            if (stat.isSymbolicLink()) {
-              const resolvedTarget = resolve(dir, readlinkSync(targetLink));
-              if (!existsSync(resolvedTarget)) {
-                rmSync(targetLink, { force: true });
-              }
-            }
-          } catch {}
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          const link = join(dir, entry.name);
+          if (!entry.isSymbolicLink() || existsSync(link)) continue;
+          const parent = dirname(resolve(dir, readlinkSync(link)));
+          if (parent === resolve(this.hubDir) || parent === hubReal) rmSync(link, { force: true });
         }
       } catch {}
     }
@@ -286,14 +304,16 @@ export class SkillRegistry {
    * Create a new skill in hub and immediately sync to all CLIs
    */
   createSkill(name: string, description: string, opts?: { scriptName?: string; scriptContent?: string }): SkillInfo {
-    const safeName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    const safeName = toSkillDirName(name);
+    if (!safeName) throw new Error("A skill name needs at least one letter or digit");
     const skillDir = join(this.hubDir, safeName);
+    if (existsSync(skillDir)) throw new Error(`Skill "${safeName}" already exists`);
     mkdirSync(skillDir, { recursive: true });
 
     const scriptsDir = join(skillDir, "scripts");
     mkdirSync(scriptsDir, { recursive: true });
 
-    const scriptName = opts?.scriptName ?? "run.py";
+    const scriptName = basename(opts?.scriptName ?? "run.py");
     const scriptPath = join(scriptsDir, scriptName);
     const defaultScriptContent =
       opts?.scriptContent ??
@@ -310,8 +330,7 @@ if __name__ == "__main__":
 
     const desc = description.trim() || `Custom skill: ${safeName}`;
     const skillMdContent = `---
-name: ${safeName}
-description: ${desc}
+${stringifyYaml({ name: safeName, description: desc }, { lineWidth: 0 }).trim()}
 ---
 
 # ${safeName}
@@ -343,9 +362,7 @@ python3 ${scriptPath} [options]
     skillMd: string;
     files: Array<{ name: string; relPath: string; isDir: boolean; size: number }>;
   } | null {
-    const safeName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-    const skills = this.list();
-    const skill = skills.find((s) => s.name === safeName || s.name === name || basename(s.dir) === safeName);
+    const skill = this.find(name);
     if (!skill) return null;
 
     const skillMdPath = join(skill.dir, "SKILL.md");
@@ -378,17 +395,15 @@ python3 ${scriptPath} [options]
    * Update SKILL.md content of a skill and re-sync across CLIs
    */
   updateSkill(name: string, skillMd: string): SkillInfo {
-    const safeName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-    const skillDir = join(this.hubDir, safeName);
-    if (!existsSync(skillDir)) {
+    const skill = this.find(name);
+    if (!skill) {
       throw new Error(`Skill "${name}" not found in hub`);
     }
 
-    const skillMdPath = join(skillDir, "SKILL.md");
-    writeFileSync(skillMdPath, skillMd, "utf-8");
+    writeFileSync(skill.skillMdPath, skillMd, "utf-8");
 
     this.sync();
-    const updated = this.list().find((s) => s.name === safeName || basename(s.dir) === safeName);
+    const updated = this.list().find((s) => s.dir === skill.dir);
     if (!updated) {
       throw new Error(`Failed to update skill "${name}"`);
     }
@@ -399,26 +414,29 @@ python3 ${scriptPath} [options]
    * Permanently delete a skill from Hub and remove symlinks across all 4 CLIs
    */
   deleteSkill(name: string): boolean {
-    const safeName = name.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
-    const hubSkillDir = join(this.hubDir, safeName);
-    if (!existsSync(hubSkillDir)) {
-      return false;
-    }
+    const skill = this.find(name);
+    if (!skill) return false;
 
-    // 1. Remove Hub canonical directory
-    rmSync(hubSkillDir, { recursive: true, force: true });
-
-    // 2. Remove symlinks in all 4 CLIs
-    const cliDirs = [this.claudeSkillsDir, this.agySkillsDir, this.codexSkillsDir, this.grokSkillsDir];
-    for (const dir of cliDirs) {
-      const target = join(dir, safeName);
+    // Links first, while they can still be told from other skills of the same name
+    const real = realPathOf(skill.dir);
+    for (const dir of [this.claudeSkillsDir, this.agySkillsDir, this.codexSkillsDir, this.grokSkillsDir]) {
+      const target = join(dir, basename(skill.dir));
       try {
-        if (existsSync(target)) {
-          rmSync(target, { recursive: true, force: true });
-        }
+        if (lstatSync(target).isSymbolicLink() && realPathOf(target) === real) rmSync(target, { force: true });
       } catch {}
     }
-
+    rmSync(skill.dir, { recursive: true, force: true });
     return true;
+  }
+
+  /** A skill of the hub by its directory name or by the name in its SKILL.md. */
+  private find(name: string): SkillInfo | undefined {
+    const skills = this.list();
+    const dirName = toSkillDirName(name);
+    return (
+      skills.find((s) => basename(s.dir) === name) ??
+      skills.find((s) => basename(s.dir) === dirName) ??
+      skills.find((s) => s.name === name || s.name === dirName)
+    );
   }
 }

@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { basename } from "node:path";
 import {
   Client,
   GatewayIntentBits,
@@ -26,7 +27,39 @@ import type {
   HistoryMessage,
 } from "../types.js";
 import type { MessageStore } from "../../sessions/message-store.js";
+import { downloadPath } from "../../util/file-name.js";
 import { prepareDiscordText } from "./formatter.js";
+
+// A suggested answer that looks like a bot menu's "model:opus" is marked as text
+const SAY_PREFIX = "say:";
+
+/** Buttons that answer with their own label; Discord allows five in a row, and no two with the same id. */
+function choiceRow(labels: string[]): ActionRowBuilder<ButtonBuilder> {
+  const ids = new Map(labels.map((label) => [(label.includes(":") ? SAY_PREFIX + label : label).slice(0, 100), label]));
+  return new ActionRowBuilder<ButtonBuilder>().addComponents(
+    [...ids].slice(0, 5).map(([id, label]) =>
+      new ButtonBuilder().setCustomId(id).setLabel(label.slice(0, 80)).setStyle(ButtonStyle.Secondary)),
+  );
+}
+
+/**
+ * Splits a message into a command and its arguments. Without a slash, only what can hardly be anything else is one:
+ * the bare word, or a setting with its value ("engine codex", "jobs stop 3"). "help me fix this" is a message.
+ */
+export function parseDiscordCommand(text: string, isCommand: (name: string) => boolean): { name: string; args: string } | null {
+  const slash = text.startsWith("/");
+  const body = slash ? text.slice(1).trim() : text;
+  const word = body.split(/\s+/)[0] ?? "";
+  const name = word.toLowerCase();
+  const args = body.slice(word.length).trim();
+  if (!isCommand(name)) return null;
+  if (slash || !args) return { name, args };
+  if (/^(engine|cli|new)$/.test(name) && /^(claude|codex|agy|grok)$/i.test(args)) return { name, args };
+  if (/^(model|effort|thinking)$/.test(name) && /^[\w.:-]+$/.test(args)) return { name, args };
+  if (name === "sessions" && /^\d+$/.test(args)) return { name, args };
+  if (/^(cron|jobs)$/.test(name) && /^[a-z]+(\s+#?\d+)?$/i.test(args)) return { name, args };
+  return null;
+}
 
 export function extractEmbedText(embeds?: readonly any[]): string {
   if (!embeds || embeds.length === 0) return "";
@@ -148,7 +181,8 @@ export class DiscordAdapter implements ChannelAdapter {
   private messageHandler?: MessageHandler;
   private commandHandlers = new Map<string, CommandHandler>();
   private callbackHandlers = new Map<string, (ctx: any) => Promise<void>>();
-  private activeSlashInteractions = new Map<string, ChatInputCommandInteraction>();
+  // Slash command being handled; the first message sent to its channel meanwhile becomes the answer to it
+  private slash = new AsyncLocalStorage<{ chatId: string; interaction: ChatInputCommandInteraction; answered: boolean }>();
   // A button click arrives with the interaction's id, which is not a message; replies to it go to the message that
   // carried the buttons instead, or Discord shows them as replying to a message that cannot be loaded
   private buttonMessageIds = new Map<string, string>();
@@ -312,6 +346,8 @@ export class DiscordAdapter implements ChannelAdapter {
       return new Client({
         intents,
         partials: [Partials.Channel, Partials.Message],
+        // An agent quoting "@everyone" must not ping the whole server
+        allowedMentions: { parse: ["users", "roles"], repliedUser: true },
       });
     };
 
@@ -348,7 +384,7 @@ export class DiscordAdapter implements ChannelAdapter {
 
       let text = message.content.trim();
       const isMentioned = client.user && (
-        message.mentions.has(client.user, { ignoreRepliedUser: true }) ||
+        message.mentions.has(client.user, { ignoreRepliedUser: true, ignoreEveryone: true }) ||
         text.includes(client.user.id)
       );
       if (client.user && isMentioned) {
@@ -435,8 +471,10 @@ export class DiscordAdapter implements ChannelAdapter {
       // Note: Discord conversation history is retrieved directly from Discord Cloud via fetchHistory,
       // without persisting to a local JSONL message database.
 
-      // Incoming messages from bots are ignored unless they explicitly mention this bot OR directly reply to this bot
-      if (message.author.bot && !isMentioned && !isReplyToBot) {
+      // Incoming messages from bots are ignored unless they explicitly mention this bot. A mere reply does not count:
+      // the progress card of another PocketAgent bot replies to the message it works on, so two bots would keep
+      // answering each other's cards.
+      if (message.author.bot && !isMentioned) {
         return;
       }
 
@@ -445,7 +483,8 @@ export class DiscordAdapter implements ChannelAdapter {
         text = "请针对被引用的这条消息进行分析和解读。";
       }
 
-      const triggerWords = this.triggerWordsResolver?.(message.channelId || message.guildId || "");
+      // Configured per server, or for a single channel
+      const triggerWords = [message.channelId, message.guildId].flatMap((id) => (id && this.triggerWordsResolver?.(id)) || []);
       const matchedTrigger = triggerWords?.some((word) => {
         const trimmed = word.trim();
         return trimmed.length > 0 && text.toLowerCase().includes(trimmed.toLowerCase());
@@ -483,13 +522,13 @@ export class DiscordAdapter implements ChannelAdapter {
         raw: message,
       };
 
-      const cmdText = text.startsWith("/") ? text.slice(1).trim() : text;
-      const parts = cmdText.split(/\s+/);
-      const cmd = parts[0]?.toLowerCase();
-      const args = cmdText.slice(cmd.length).trim();
-      const handler = this.commandHandlers.get(cmd);
-      if (handler && (text.startsWith("/") || isMentioned || isDM)) {
-        inbound.text = args;
+      const command = text.startsWith("/") || isMentioned || isDM
+        ? parseDiscordCommand(text, (name) => this.commandHandlers.has(name))
+        : null;
+      const handler = command && this.commandHandlers.get(command.name);
+      if (handler) {
+        const cmd = command.name;
+        inbound.text = command.args;
         try {
           await handler(inbound);
         } catch (err) {
@@ -539,15 +578,12 @@ export class DiscordAdapter implements ChannelAdapter {
           raw: interaction,
         };
 
-        this.activeSlashInteractions.set(interaction.channelId, interaction);
-        setTimeout(() => {
-          if (this.activeSlashInteractions.get(interaction.channelId) === interaction) {
-            this.activeSlashInteractions.delete(interaction.channelId);
-          }
-        }, 600000);
-
+        const slash = { chatId: interaction.channelId, interaction, answered: false };
         try {
-          await handler(inbound);
+          await this.slash.run(slash, () => handler(inbound));
+          // No access, or nothing to say: without this it would show "thinking…" for 15 minutes
+          if (!slash.answered) await interaction.deleteReply().catch(() => {});
+          slash.answered = true;
         } catch (err) {
           this.log.error({ error: err instanceof Error ? err.message : String(err), cmd }, "Discord slash command failed");
         }
@@ -568,13 +604,16 @@ export class DiscordAdapter implements ChannelAdapter {
       }
 
       if (matchedHandler) {
+        // Discord shows "interaction failed" unless it hears back within 3 seconds
+        await btnInteraction.deferUpdate().catch(() => {});
         const ctx = {
           data: customId,
           chatId: btnInteraction.channelId,
           senderId: btnInteraction.user.id,
           senderName: btnInteraction.user.displayName || btnInteraction.user.username,
+          isGroup: btnInteraction.guildId !== null,
           editMessageText: async (newText: string) => {
-            await btnInteraction.update({
+            await btnInteraction.editReply({
               content: newText,
               components: [],
             });
@@ -588,9 +627,10 @@ export class DiscordAdapter implements ChannelAdapter {
         }
       } else {
         // If no callback handler matched, it's an interactive user button (e.g. from an AI prompt)
+        const label = customId.startsWith(SAY_PREFIX) ? customId.slice(SAY_PREFIX.length) : customId;
         const prevContent = btnInteraction.message?.content || "";
         await btnInteraction.update({
-          content: prevContent ? `${prevContent}\n\n→ **${customId}**` : `→ **${customId}**`,
+          content: prevContent ? `${prevContent}\n\n→ **${label}**` : `→ **${label}**`,
           components: [],
         }).catch(async () => {
           await btnInteraction.deferUpdate().catch(() => {});
@@ -607,7 +647,7 @@ export class DiscordAdapter implements ChannelAdapter {
           senderId: btnInteraction.user.id,
           senderName: btnInteraction.user.displayName || btnInteraction.user.username,
           messageId: btnInteraction.id,
-          text: customId,
+          text: label,
           isGroup: btnInteraction.guildId !== null,
           timestamp: Math.floor(btnInteraction.createdTimestamp / 1000),
           replyToMessageId: btnInteraction.message?.id,
@@ -648,7 +688,6 @@ export class DiscordAdapter implements ChannelAdapter {
     const ids: string[] = [];
 
     const chunks = prepareDiscordText(msg.text);
-    const firstChunk = chunks[0] || msg.text;
     const files = msg.attachments?.map((a) => {
       const fileName = a.caption && /\.[a-z0-9]+$/i.test(a.caption) ? a.caption : basename(a.path);
       return {
@@ -658,36 +697,8 @@ export class DiscordAdapter implements ChannelAdapter {
       };
     }) ?? [];
 
-    const slashInteraction = this.activeSlashInteractions.get(msg.chatId);
-    if (slashInteraction) {
-      this.activeSlashInteractions.delete(msg.chatId);
-      const payload: any = { content: firstChunk };
-      if (files.length > 0) payload.files = files;
-      const res = await slashInteraction.editReply(payload).catch(() => null);
-      const resId = (res as any)?.id ?? "";
-      if (resId) {
-        ids.push(resId);
-        this.recordOutbound(msg.chatId, resId, firstChunk);
-        this.outboundCallback?.(msg.chatId, firstChunk, resId);
-      }
-      if (chunks.length > 1) {
-        const channel = await this.client.channels.fetch(msg.chatId).catch(() => null);
-        if (channel && channel.isTextBased()) {
-          for (let i = 1; i < chunks.length; i++) {
-            const followUp = await (channel as any).send({ content: chunks[i] }).catch(() => null);
-            if (followUp?.id) {
-              ids.push(followUp.id);
-              this.recordOutbound(msg.chatId, followUp.id, chunks[i]);
-              this.outboundCallback?.(msg.chatId, chunks[i], followUp.id);
-            }
-          }
-        }
-      }
-      return { primary: resId, ids };
-    }
-
+    const components = msg.buttons?.length ? [choiceRow(msg.buttons)] : undefined;
     const channel = await this.client.channels.fetch(msg.chatId).catch(() => null);
-    if (!channel || !channel.isTextBased()) return { primary: "", ids };
 
     let lastMsg: Message | undefined;
     for (let i = 0; i < chunks.length; i++) {
@@ -702,10 +713,8 @@ export class DiscordAdapter implements ChannelAdapter {
       if (isLast && files.length > 0) {
         payload.files = files;
       }
-      lastMsg = await (channel as any).send(payload).catch((err: any) => {
-        this.log.error({ error: err?.message, chatId: msg.chatId }, "Failed to send message to Discord channel");
-        return undefined;
-      });
+      if (isLast && components) payload.components = components;
+      lastMsg = await this.post(channel, msg.chatId, payload);
       if (lastMsg) {
         ids.push(lastMsg.id);
         this.recordOutbound(msg.chatId, lastMsg.id, chunk);
@@ -734,104 +743,55 @@ export class DiscordAdapter implements ChannelAdapter {
       }
     }
 
-    const chunks = prepareDiscordText(text);
-    const mainText = chunks[0] || text;
-
-    const slashInteraction = this.activeSlashInteractions.get(chatId);
-    if (slashInteraction) {
-      this.activeSlashInteractions.delete(chatId);
-      const res = await slashInteraction.editReply({
-        content: mainText,
-        components: rows,
-      }).catch(() => null);
-      const resId = (res as any)?.id ?? "";
-      if (resId) {
-        this.recordOutbound(chatId, resId, mainText);
-        this.outboundCallback?.(chatId, mainText, resId);
-      }
-      if (chunks.length > 1) {
-        const channel = await this.client.channels.fetch(chatId).catch(() => null);
-        if (channel && channel.isTextBased()) {
-          for (let i = 1; i < chunks.length; i++) {
-            const followUp = await (channel as any).send({ content: chunks[i] }).catch(() => null);
-            if (followUp?.id) {
-              this.recordOutbound(chatId, followUp.id, chunks[i]);
-              this.outboundCallback?.(chatId, chunks[i], followUp.id);
-            }
-          }
-        }
-      }
-      return resId;
-    }
-
     const channel = await this.client.channels.fetch(chatId).catch(() => null);
-    if (!channel || !channel.isTextBased()) return "";
-
-    const sent = await (channel as any).send({
-      content: mainText,
-      components: rows,
-    }).catch((err: any) => {
-      this.log.error({ error: err?.message, chatId }, "Failed to send Discord message with buttons");
-      return null;
-    });
-
-    if (sent?.id) {
-      this.recordOutbound(chatId, sent.id, mainText);
-      this.outboundCallback?.(chatId, mainText, sent.id);
+    const chunks = prepareDiscordText(text);
+    let id = "";
+    for (let i = 0; i < chunks.length; i++) {
+      // The buttons go below the end of a long text
+      const sent = await this.post(channel, chatId, { content: chunks[i], ...(i === chunks.length - 1 ? { components: rows } : {}) });
+      if (!sent?.id) continue;
+      id = sent.id;
+      this.recordOutbound(chatId, id, chunks[i]);
+      this.outboundCallback?.(chatId, chunks[i], id);
     }
-
-    if (chunks.length > 1) {
-      for (let i = 1; i < chunks.length; i++) {
-        const followUp = await (channel as any).send({ content: chunks[i] }).catch(() => null);
-        if (followUp?.id) {
-          this.recordOutbound(chatId, followUp.id, chunks[i]);
-          this.outboundCallback?.(chatId, chunks[i], followUp.id);
-        }
-      }
-    }
-
-    return sent?.id ?? "";
+    return id;
   }
 
-  async editMessage(chatId: string, messageId: string, text: string, buttons?: string[]): Promise<void> {
-    if (!this.client) return;
-    const channel = await this.client.channels.fetch(chatId).catch(() => null);
-    if (!channel || !channel.isTextBased()) return;
-    const msg = await (channel as any).messages.fetch(messageId).catch(() => null);
-    if (msg) {
-      const chunks = prepareDiscordText(text);
-      const firstChunk = chunks[0] || text;
-      const payload: any = { content: firstChunk };
-      if (buttons && buttons.length > 0) {
-        const row = new ActionRowBuilder<ButtonBuilder>();
-        for (const btn of buttons.slice(0, 5)) {
-          row.addComponents(
-            new ButtonBuilder()
-              .setCustomId(btn)
-              .setLabel(btn.slice(0, 80))
-              .setStyle(ButtonStyle.Secondary)
-          );
-        }
-        payload.components = [row];
+  /** Posts one message: as the answer to the slash command being handled if it has none yet, otherwise in the channel. */
+  private async post(channel: unknown, chatId: string, payload: any): Promise<Message | undefined> {
+    const slash = this.slash.getStore();
+    if (slash && !slash.answered && slash.chatId === chatId) {
+      slash.answered = true;
+      const { reply: _reply, ...content } = payload;
+      try {
+        return (await slash.interaction.editReply(content)) as Message;
+      } catch (err) {
+        this.log.warn({ error: err instanceof Error ? err.message : String(err), chatId }, "Could not answer the slash command, posting in the channel");
       }
-      await msg.edit(payload).catch((err: any) => {
-        this.log.error({ error: err?.message, chatId, messageId }, "Failed to edit Discord message");
-      });
-      this.recordOutbound(chatId, messageId, firstChunk);
-      this.outboundCallback?.(chatId, firstChunk, messageId);
+    }
+    if (!(channel as any)?.isTextBased?.()) return undefined;
+    return (channel as any).send(payload).catch((err: any) => {
+      this.log.error({ error: err?.message, chatId }, "Failed to send message to Discord channel");
+      return undefined;
+    });
+  }
 
-      if (chunks.length > 1) {
-        for (let i = 1; i < chunks.length; i++) {
-          const followUp = await (channel as any).send({ content: chunks[i] }).catch((err: any) => {
-            this.log.error({ error: err?.message, chatId }, "Failed to send follow-up Discord chunk");
-            return null;
-          });
-          if (followUp?.id) {
-            this.recordOutbound(chatId, followUp.id, chunks[i]);
-            this.outboundCallback?.(chatId, chunks[i], followUp.id);
-          }
-        }
-      }
+  /** Rejects if the message could not be edited, so that the caller can send the text as a new one. */
+  async editMessage(chatId: string, messageId: string, text: string, buttons?: string[]): Promise<void> {
+    if (!this.client) throw new Error("Discord is not connected");
+    const channel = await this.client.channels.fetch(chatId);
+    if (!channel || !channel.isTextBased()) throw new Error("Channel not found or not text-based");
+    const msg = await (channel as any).messages.fetch(messageId);
+    const chunks = prepareDiscordText(text);
+    const components = buttons?.length ? [choiceRow(buttons)] : undefined;
+    for (let i = 0; i < chunks.length; i++) {
+      const payload: any = { content: chunks[i] };
+      if (components && i === chunks.length - 1) payload.components = components;
+      const sent = i === 0 ? await msg.edit(payload) : await this.post(channel, chatId, payload);
+      const id = i === 0 ? messageId : sent?.id;
+      if (!id) continue;
+      this.recordOutbound(chatId, id, chunks[i]);
+      this.outboundCallback?.(chatId, chunks[i], id);
     }
   }
 
@@ -904,13 +864,7 @@ export class DiscordAdapter implements ChannelAdapter {
     const resp = await fetch(fileId);
     if (!resp.ok) throw new Error(`Failed to download Discord file: ${resp.status}`);
     const buffer = Buffer.from(await resp.arrayBuffer());
-    const ext = fileName && fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "";
-    const ts = Date.now();
-    const idSuffix = fileId.slice(-8).replace(/[^a-zA-Z0-9]/g, "");
-    const baseName = fileName
-      ? fileName.replace(/(\.[^.]+)$/, `_${ts}$1`).replace(/^([^.]+)$/, `$1_${ts}`)
-      : `${ts}_${idSuffix}${ext}`;
-    const localPath = join(destDir, baseName);
+    const localPath = downloadPath(destDir, fileName ?? new URL(fileId).pathname);
     mkdirSync(destDir, { recursive: true });
     writeFileSync(localPath, buffer);
     return localPath;

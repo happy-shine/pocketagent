@@ -23,6 +23,17 @@ bots:
   #   channel: discord
   #   token: "MTE3..."
 
+# Optional: the dashboard and API only answer requests addressed to this machine itself. List any other name you
+# open the dashboard under, such as a reverse proxy or a Tailscale host.
+# gateway:
+#   allowedHosts: ["my-mac.tailnet.ts.net"]
+
+# Optional: Codex runs as one process per conversation (codex app-server), which keeps its connection between
+# messages. false starts a new process for every message (codex exec), as with a CLI too old for app-server.
+# engines:
+#   codex:
+#     appServer: true  # default
+
 # Optional: keep long chats sharp. Past this many tokens Claude Code and Codex summarize the conversation,
 # and Antigravity starts a new one with a handover of the recent turns. Grok keeps its own setting.
 # engines:

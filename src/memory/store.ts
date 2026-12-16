@@ -86,21 +86,23 @@ export function memoryDirFor(rootDir: string, owner: MemoryOwner, scope: MemoryS
 export function isMemoryFileName(file: string): boolean {
   // NFKC folds look-alikes such as fullwidth dots and slashes into the characters they imitate
   const normalized = file.normalize("NFKC");
+  // On a case-insensitive disk (macOS) memory.md is the index
+  if (file.toLowerCase() === MEMORY_INDEX.toLowerCase()) return false;
   return /^[A-Za-z0-9][A-Za-z0-9._-]{0,120}\.md$/.test(file) && normalized === file && !file.includes("..");
 }
 
 // High-confidence credential shapes. The prompt already forbids saving secrets; this keeps one that slipped into an
 // index out of every later prompt.
 const SECRET_PATTERNS: RegExp[] = [
-  /\b\d{8,10}:AA[A-Za-z0-9_-]{33}\b/g, // Telegram bot token
-  /\b[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}\b/g, // Discord bot token
+  /\b\d{8,10}:AA[A-Za-z0-9_-]{33}(?![A-Za-z0-9_-])/g, // Telegram bot token
+  /\b[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,38}(?![A-Za-z0-9_-])/g, // Discord bot token
   /\bsk-ant-[A-Za-z0-9_-]{20,}/g, // Anthropic
   /\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{20,}/g, // OpenAI
   /\bxai-[A-Za-z0-9]{40,}/g, // xAI
   /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\b/g, // GitHub
   /\bgithub_pat_[A-Za-z0-9_]{60,}/g,
   /\b(?:AKIA|ASIA)[A-Z2-7]{16}\b/g, // AWS access key id
-  /\bAIza[A-Za-z0-9_-]{35}\b/g, // Google API key
+  /\bAIza[A-Za-z0-9_-]{35}(?![A-Za-z0-9_-])/g, // Google API key
   /\bxox[abprs]-[A-Za-z0-9-]{10,}/g, // Slack
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g,
 ];
@@ -185,7 +187,8 @@ export function listMemoryFiles(dir: string): MemoryFileInfo[] {
     const path = join(dir, entry.name);
     try {
       const stat = lstatSync(path);
-      const head = readRegularFile(path, FRONTMATTER_SCAN_BYTES) ?? "";
+      // Names and descriptions go into prompts too
+      const head = redactSecrets(readRegularFile(path, FRONTMATTER_SCAN_BYTES) ?? "").text;
       files.push({ file: entry.name, ...parseFrontmatter(head), size: stat.size, mtime: stat.mtimeMs });
     } catch {
       // Removed while listing

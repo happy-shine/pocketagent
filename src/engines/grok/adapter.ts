@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
+import { LineReader } from "../line-reader.js";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
@@ -166,13 +166,13 @@ export class GrokEngineAdapter implements EngineAdapter {
       markMemorySeen(session, "grok", memory);
 
       if (session.turns && session.turns.length > 0) {
-        const primer = buildContextHandoverPrimer(session, "grok", ep.workspaceDir);
+        const primer = buildContextHandoverPrimer(session, "grok", ep.workspaceDir, undefined, text);
         if (primer) {
           fullPrompt = `${primer}\n\n${text}`;
         }
       }
     } else if (session.lastEngine && session.lastEngine !== "grok") {
-      const deltaTurns = getDeltaTurnsForEngine(session, "grok");
+      const deltaTurns = getDeltaTurnsForEngine(session, "grok", text);
       if (deltaTurns.length > 0) {
         const deltaLines = deltaTurns.map(
           (t) => `[${t.role === "assistant" ? `Assistant (${t.engine})` : "User"}]: ${t.text}`,
@@ -239,10 +239,10 @@ export class GrokEngineAdapter implements EngineAdapter {
     const mapper = new GrokEventMapper();
     let sawEvent = false;
     let sawResult = false;
-    const rl = createInterface({ input: proc.stdout!, crlfDelay: Infinity });
+    const lines = new LineReader(proc.stdout).lines();
 
     try {
-      for await (const line of rl) {
+      for await (const line of lines) {
         const jsonEvent = parseGrokJsonLine(line);
         if (!jsonEvent) continue;
         sawEvent = true;
@@ -296,7 +296,6 @@ export class GrokEngineAdapter implements EngineAdapter {
       }
       return "ok";
     } finally {
-      rl.close();
       if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
       rmSync(promptFile, { force: true });
     }
@@ -359,7 +358,7 @@ export class GrokEngineAdapter implements EngineAdapter {
     const ep = this.processes.get(sessionId);
     if (!ep) return;
     ep.idleTimer = setTimeout(() => {
-      this.processes.delete(sessionId);
+      if (this.processes.get(sessionId) === ep) this.processes.delete(sessionId);
     }, this.config.idleTimeoutMs);
   }
 

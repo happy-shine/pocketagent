@@ -224,6 +224,8 @@ export class ProgressTracker {
     this.done = true;
     this.stop();
     await this.pendingFlush;
+    // Skipped ticks resolve at once; an update sent by an earlier one may still be on its way
+    await this.flushInFlight;
     if (this.messageId) {
       const progressId = this.messageId;
       this.messageId = null;
@@ -246,6 +248,8 @@ export class ProgressTracker {
     this.done = true;
     this.stop();
     await this.pendingFlush;
+    // Skipped ticks resolve at once; an update sent by an earlier one may still be on its way
+    await this.flushInFlight;
 
     const isTelegram = this.channel.type === "telegram";
     const { mention } = opts;
@@ -283,12 +287,15 @@ export class ProgressTracker {
         );
         return;
       } catch {
-        // Fall back to sending new message if edit fails
+        // The card may be gone or uneditable; send a new message instead
+        await this.channel.deleteMessage?.(this.chatId, this.messageId).catch(() => {});
+        this.messageId = null;
       }
     }
     await this.channel.send({
       chatId: this.chatId,
       text: textToSend,
+      buttons,
       replyToMessageId: this.replyToMessageId,
       parseMode,
       plainFallback,

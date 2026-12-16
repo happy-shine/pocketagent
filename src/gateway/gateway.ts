@@ -1,12 +1,12 @@
-import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, statSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
-import { join, resolve, relative } from "node:path";
+import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, realpathSync, statSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
+import { basename, dirname, join, resolve, relative } from "node:path";
 import type { Logger } from "pino";
 import { syncSourceSnapshot } from "../source/snapshot.js";
 import { ApiServer, type ApiSessionBinding, type CronApiResult, type JobApiResult } from "../api/server.js";
 import { DEFAULT_SEND_LIMITS } from "../api/send-limiter.js";
 import { BotInstance } from "../bot/bot-instance.js";
 import { setMessageStore } from "../channels/telegram/handlers.js";
-import { loadConfig, resolveBots, resolveDataDir, saveConfig, syncPairingToConfig } from "../config/loader.js";
+import { parseConfig, resolveBots, resolveDataDir, saveConfig, syncPairingToConfig } from "../config/loader.js";
 import type { GatewayConfig, ResolvedBotConfig } from "../config/types.js";
 import type { EngineType } from "../config/schema.js";
 import { EngineManager } from "../engines/manager.js";
@@ -67,6 +67,9 @@ export interface WorkspaceFileInfo {
   mtime: number;
 }
 
+// Quiet time after the config file changed before it is read: editors write it in several steps
+const CONFIG_SETTLE_MS = 300;
+
 function getDirectoryStats(dirPath: string, maxFiles = 1000): { fileCount: number; sizeBytes: number; latestMtime: number } {
   let fileCount = 0;
   let sizeBytes = 0;
@@ -116,7 +119,13 @@ export class Gateway {
   private dataDir: string;
   private configPath: string;
   private configWatcher?: FSWatcher;
-  private lastReloadTime = 0;
+  private configTimer?: NodeJS.Timeout;
+  // Config file content the running config came from; the watcher ignores changes that leave it as it is
+  private loadedConfigText?: string;
+  // Reloads start and stop bots, so they run one after another
+  private reloadQueue: Promise<unknown> = Promise.resolve();
+  // Bots connected to their platform, for the dashboard
+  private connectedBots = new WeakSet<BotInstance>();
   private scheduler: Scheduler;
   private jobManager: JobManager;
   // Chat messages waiting to join the turn running in their session
@@ -165,7 +174,10 @@ export class Gateway {
       getSettings: () => this.config.jobs,
       onFinish: async (job) => {
         const bot = this.bots.get(job.botId);
-        return bot ? bot.handleJobFinished(job) : "failed";
+        if (!bot) return "failed";
+        // Reported once the bot connects (see startBot), instead of working out a reply nobody would get
+        if (!this.connectedBots.has(bot)) return "pending";
+        return bot.handleJobFinished(job);
       },
     });
 
@@ -202,6 +214,8 @@ export class Gateway {
   private async startBot(bot: BotInstance, attempt = 0): Promise<boolean> {
     try {
       await bot.start();
+      this.connectedBots.add(bot);
+      this.jobManager.retryPending(bot.botId);
       return true;
     } catch (err) {
       const delayMs = Math.min(30_000 * 2 ** attempt, 5 * 60_000);
@@ -390,10 +404,31 @@ export class Gateway {
     }
   }
 
-  async reloadConfig(newConfig?: GatewayConfig): Promise<{ ok: boolean; changes: string[] }> {
+  /** Applies a config that was just saved to the config file, or else whatever the file holds now. */
+  reloadConfig(newConfig?: GatewayConfig): Promise<{ ok: boolean; changes: string[] }> {
+    const result = this.reloadQueue.then(() => this.applyConfig(newConfig));
+    this.reloadQueue = result;
+    return result;
+  }
+
+  private readConfigText(): string | undefined {
     try {
-      this.lastReloadTime = Date.now();
-      const freshConfig = newConfig ?? loadConfig(this.configPath);
+      return readFileSync(this.configPath, "utf-8");
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async applyConfig(newConfig?: GatewayConfig): Promise<{ ok: boolean; changes: string[] }> {
+    try {
+      if (this.stopping) return { ok: false, changes: ["The gateway is shutting down"] };
+      const text = this.readConfigText();
+      this.loadedConfigText = text;
+      // An empty file parses as a valid config without bots, and would disconnect all of them
+      if (!newConfig && !text?.trim()) throw new Error(`Config file ${this.configPath} is missing or empty; keeping the running config`);
+      const freshConfig = newConfig ?? parseConfig(text!);
+      // Throws on an unusable bot list, before anything is changed
+      const newBotConfigs = resolveBots(freshConfig);
       const changes: string[] = [];
 
       // Check default engine
@@ -414,7 +449,6 @@ export class Gateway {
       changes.push("Engine runtime configurations updated");
 
       // Update bots
-      const newBotConfigs = resolveBots(freshConfig);
       const newBotMap = new Map<string, ResolvedBotConfig>();
       for (const bc of newBotConfigs) {
         newBotMap.set(bc.botId, bc);
@@ -434,7 +468,20 @@ export class Gateway {
       // 2. Add new bots or update existing
       for (const bc of newBotConfigs) {
         const existing = this.bots.get(bc.botId);
-        if (existing) {
+        // The bot id is part of the token, so a token that was reset still belongs to the same bot
+        const reconnect = existing && (existing.config.token !== bc.token || existing.config.discordToken !== bc.discordToken);
+        if (existing && reconnect) {
+          this.log.info({ bot: bc.name, botId: bc.botId }, "Bot token changed, reconnecting");
+          this.cancelBotRetry(bc.botId);
+          existing.updateConfig(bc);
+          await this.stopBotQuietly(existing);
+          const bot = this.createBot(bc, freshConfig);
+          this.bots.set(bot.botId, bot);
+          const started = await this.startBot(bot);
+          changes.push(started
+            ? `Reconnected bot "${bc.name}" with its new token`
+            : `Bot "${bc.name}" could not connect with its new token; retrying in the background`);
+        } else if (existing) {
           existing.updateConfig(bc);
           changes.push(`Updated bot "${bc.name}"`);
         } else {
@@ -464,7 +511,7 @@ export class Gateway {
       this.log.info({ changes }, "Config hot-reloaded successfully");
       return { ok: true, changes };
     } catch (err) {
-      this.log.error({ error: err }, "Failed to reload config");
+      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "Failed to reload config");
       return { ok: false, changes: [err instanceof Error ? err.message : String(err)] };
     }
   }
@@ -475,7 +522,7 @@ export class Gateway {
       channel: bot.config.channel,
       botId: bot.botId,
       username: bot.getUsername(),
-      status: "online" as const,
+      status: this.connectedBots.has(bot) ? ("online" as const) : ("error" as const),
       engine: bot.config.engine,
       model: bot.config.model,
       effort: bot.config.effort,
@@ -595,6 +642,7 @@ export class Gateway {
     // A chat without sessions yet is on the bot's only platform
     const channelType = bot.discord && !bot.telegram ? "discord" : bot.telegram && !bot.discord ? "telegram" : undefined;
     const s = sm.createNew(chatId, engine, model, effort, title, { channelType });
+    void sm.flush(chatId);
     return { ok: true, session: s };
   }
 
@@ -602,8 +650,14 @@ export class Gateway {
     const bot = this.bots.get(botId);
     if (!bot) return { ok: false, error: `Bot ${botId} not found` };
     const sm = bot.getSessionManager();
+    if (bot.getTurnSender(chatId)?.sessionId === sessionId) {
+      return { ok: false, error: "This session is working on a message right now; stop it first" };
+    }
+    const engine = sm.findSession(sessionId)?.activeEngine;
     const ok = sm.deleteSession(chatId, sessionId);
     if (!ok) return { ok: false, error: "Session not found" };
+    // An idle engine process may still be waiting in the session's workspace
+    if (engine) this.engineManager.release(sessionId, engine);
 
     if (deleteWorkspace) {
       const safeChatId = chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -719,7 +773,7 @@ export class Gateway {
       throw new Error("Access denied: path is outside workspaces directory");
     }
     const targetDir = resolve(join(resolvedWs, subDir));
-    if (!targetDir.startsWith(resolvedWs)) {
+    if (targetDir !== resolvedWs && !targetDir.startsWith(resolvedWs + "/")) {
       throw new Error("Access denied: path traversal detected");
     }
     if (!existsSync(targetDir)) {
@@ -972,13 +1026,21 @@ export class Gateway {
   private startConfigWatcher(): void {
     if (!existsSync(this.configPath)) return;
     try {
-      this.configWatcher = watch(this.configPath, async (event) => {
-        if (event === "change") {
-          if (Date.now() - this.lastReloadTime < 500) return;
+      // The folder rather than the file: editors replace the file when saving, which ends a watch on the file itself
+      const target = realpathSync(this.configPath);
+      const name = basename(target);
+      this.loadedConfigText ??= this.readConfigText();
+      this.configWatcher = watch(dirname(target), (_event, changed) => {
+        if (changed !== null && changed !== name) return;
+        clearTimeout(this.configTimer);
+        this.configTimer = setTimeout(() => {
+          const text = this.readConfigText();
+          if (text === undefined || text === this.loadedConfigText) return;
           this.log.info("Detected config file change, hot-reloading...");
-          await this.reloadConfig();
-        }
+          void this.reloadConfig();
+        }, CONFIG_SETTLE_MS);
       });
+      this.configWatcher.on("error", (err) => this.log.warn({ error: err.message }, "Config file watcher failed"));
     } catch (err) {
       this.log.warn({ error: err }, "Could not watch config file");
     }
@@ -991,9 +1053,11 @@ export class Gateway {
     this.scheduler.stop();
     // Running jobs keep going and are picked up again on the next start
     this.jobManager.stop();
+    clearTimeout(this.configTimer);
     if (this.configWatcher) {
       this.configWatcher.close();
     }
+    await this.reloadQueue;
     for (const bot of this.bots.values()) {
       await this.stopBotQuietly(bot);
     }

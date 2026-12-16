@@ -1,5 +1,14 @@
 import type { Session, EngineType, SessionHistoryItem } from "./types.js";
 
+/** The session's history without the message being sent: it is recorded before its turn runs, and is in the prompt. */
+function earlierTurns(session: Session, prompt?: string): SessionHistoryItem[] {
+  const turns = session.turns ?? [];
+  const last = turns[turns.length - 1];
+  if (!prompt || last?.role !== "user") return turns;
+  const text = last.text.replace(/^\[In reply to [\s\S]*?\]\n/, "");
+  return text && prompt.includes(text) ? turns.slice(0, -1) : turns;
+}
+
 /**
  * Generate context handover primer when switching from one engine to another,
  * or when an engine is newly invoked mid-session.
@@ -9,13 +18,15 @@ export function buildContextHandoverPrimer(
   targetEngine: EngineType,
   workspaceDir: string,
   maxRecentTurns: number = 8,
+  prompt?: string,
 ): string | null {
-  if (!session.turns || session.turns.length === 0) {
+  const turns = earlierTurns(session, prompt);
+  if (turns.length === 0) {
     return null;
   }
 
   const prevEngine = session.lastEngine || (session.activeEngine !== targetEngine ? session.activeEngine : null);
-  const recentTurns = session.turns.slice(-maxRecentTurns);
+  const recentTurns = turns.slice(-maxRecentTurns);
 
   const lines: string[] = [];
   lines.push(`[Context Handover Notice]`);
@@ -48,13 +59,15 @@ export function buildContextHandoverPrimer(
 export function getDeltaTurnsForEngine(
   session: Session,
   targetEngine: EngineType,
+  prompt?: string,
 ): SessionHistoryItem[] {
-  if (!session.turns || session.turns.length === 0) return [];
+  const turns = earlierTurns(session, prompt);
+  if (turns.length === 0) return [];
 
   // Find the index of the last assistant turn made by targetEngine
   let lastTargetIndex = -1;
-  for (let i = session.turns.length - 1; i >= 0; i--) {
-    const t = session.turns[i];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i];
     if (t.role === "assistant" && t.engine === targetEngine) {
       lastTargetIndex = i;
       break;
@@ -63,9 +76,9 @@ export function getDeltaTurnsForEngine(
 
   // If targetEngine never spoke in this session, return all turns
   if (lastTargetIndex === -1) {
-    return session.turns;
+    return turns;
   }
 
   // Return turns that happened strictly after targetEngine's last response
-  return session.turns.slice(lastTargetIndex + 1);
+  return turns.slice(lastTargetIndex + 1);
 }

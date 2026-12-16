@@ -3,10 +3,21 @@ import type { Logger } from "pino";
 import type { ChannelAdapter, OutboundMessage, MessageHandler, CommandHandler, InlineButton } from "../types.js";
 import type { MessageStore } from "../../sessions/message-store.js";
 import { createBot } from "./bot.js";
-import { registerHandlers } from "./handlers.js";
-import { splitMessage, stripHtml } from "./formatter.js";
+import { choiceKeyboard, registerHandlers } from "./handlers.js";
+import { splitHtml, splitMessage, stripHtml } from "./formatter.js";
+import { downloadPath } from "../../util/file-name.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+
+const POLLING_RETRY_MS = 15_000;
+
+function isParseError(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("can't parse entities");
+}
+
+function isNotModified(err: unknown): boolean {
+  return err instanceof Error && err.message.includes("message is not modified");
+}
 
 export class TelegramAdapter implements ChannelAdapter {
   readonly type = "telegram";
@@ -24,12 +35,26 @@ export class TelegramAdapter implements ChannelAdapter {
   private outboundCallback?: (chatId: string, text: string, messageId: string) => void;
   private triggerWordsResolver?: (chatId: string) => string[];
   username?: string;
+  // Forum topic of the message being handled, which everything sent to the chat meanwhile goes to. Without it Telegram
+  // posts to the group's General topic.
+  private topic = new AsyncLocalStorage<{ chatId: string; threadId: string }>();
 
   constructor(token: string, log: Logger) {
     this.token = token;
     this.log = log.child({ module: "telegram" });
     this.bot = createBot(token, this.log);
     this.botName = "PocketAgent";
+    this.bot.api.config.use((prev, method, payload, signal) => {
+      const topic = this.topic.getStore();
+      if (topic && method.startsWith("send") && "chat_id" in payload && String(payload.chat_id) === topic.chatId && !("message_thread_id" in payload)) {
+        return prev(method, { ...payload, message_thread_id: Number(topic.threadId) }, signal);
+      }
+      return prev(method, payload, signal);
+    });
+  }
+
+  private inTopic<T>(chatId: string, threadId: string | undefined, run: () => T): T {
+    return threadId ? this.topic.run({ chatId, threadId }, run) : run();
   }
 
   get botUserId(): string {
@@ -50,6 +75,7 @@ export class TelegramAdapter implements ChannelAdapter {
     if (!chatId.startsWith("-")) return;
     // A reply lands in the forum topic of the message it answers
     const replied = replyToId ? this.messageStore.find(chatId, replyToId) : undefined;
+    const topic = this.topic.getStore();
     this.messageStore.append(chatId, {
       id: messageId,
       ts: Math.floor(Date.now() / 1000),
@@ -59,7 +85,7 @@ export class TelegramAdapter implements ChannelAdapter {
       replyToId,
       replyToSender: replied?.sender,
       replyToText: replied?.text,
-      threadId: replied?.threadId,
+      threadId: replied?.threadId ?? (topic?.chatId === chatId ? topic.threadId : undefined),
     });
   }
 
@@ -76,7 +102,7 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   onMessage(handler: MessageHandler): void {
-    this.messageHandler = handler;
+    this.messageHandler = (msg) => this.inTopic(msg.chatId, msg.threadId, () => handler(msg));
   }
 
   onOutbound(cb: (chatId: string, text: string, messageId: string) => void): void {
@@ -88,11 +114,15 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   onCommand(command: string, handler: CommandHandler): void {
-    this.commandHandlers.set(command, handler);
+    this.commandHandlers.set(command, (msg) => this.inTopic(msg.chatId, msg.threadId, () => handler(msg)));
   }
 
   onCallback(prefix: string, handler: (ctx: Context) => Promise<void>): void {
-    this.callbackHandlers.set(prefix, handler);
+    this.callbackHandlers.set(prefix, (ctx) => {
+      const msg = ctx.callbackQuery?.message;
+      const threadId = msg && "is_topic_message" in msg && msg.is_topic_message ? msg.message_thread_id : undefined;
+      return this.inTopic(String(msg?.chat.id), threadId ? String(threadId) : undefined, () => handler(ctx));
+    });
   }
 
   getCallbackHandler(prefix: string): ((ctx: Context) => Promise<void>) | undefined {
@@ -162,11 +192,26 @@ export class TelegramAdapter implements ChannelAdapter {
     this.username = me!.username;
     this.log.info({ username: this.username }, "Telegram bot started");
 
-    this.bot.start({
-      onStart: () => {
-        this.log.info("Telegram polling started");
-      },
-    });
+    void this.poll();
+  }
+
+  /** Receives messages until the bot is stopped. grammY gives up when another program polls with the same token. */
+  private async poll(): Promise<void> {
+    while (!this.stopped) {
+      try {
+        await this.bot.start({ onStart: () => this.log.info("Telegram polling started") });
+        return;
+      } catch (err) {
+        if (this.stopped) return;
+        const error = err instanceof Error ? err.message : String(err);
+        if ((err as { error_code?: number }).error_code === 401) {
+          this.log.error({ error }, "Telegram no longer accepts the bot token; the bot receives no messages until it is replaced");
+          return;
+        }
+        this.log.error({ error }, `Telegram polling failed, trying again in ${POLLING_RETRY_MS / 1000} s. Is the token used by another program?`);
+        await new Promise((r) => setTimeout(r, POLLING_RETRY_MS));
+      }
+    }
   }
 
   async stop(): Promise<void> {
@@ -182,33 +227,24 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async sendMessages(msg: OutboundMessage): Promise<string[]> {
     // Telegram rejects empty messages; file-only sends carry their text as the attachment caption
-    const chunks = msg.text ? splitMessage(msg.text) : [];
+    const chunks = msg.text ? this.split(msg.text, msg.parseMode) : [];
     const ids: string[] = [];
 
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i];
       const isFirst = i === 0;
-      const replyId = isFirst && msg.replyToMessageId ? Number(msg.replyToMessageId) : undefined;
-      const replyOpts = replyId ? { reply_parameters: { message_id: replyId, allow_sending_without_reply: true } } : {};
-      const parseOpts = msg.parseMode ? { parse_mode: msg.parseMode as "MarkdownV2" | "HTML" } : {};
-
       let sent;
       try {
-        sent = await this.bot.api.sendMessage(msg.chatId, chunk, {
-          ...parseOpts,
-          ...replyOpts,
+        sent = await this.sendChunk(msg.chatId, chunk, {
+          parseMode: msg.parseMode,
+          replyToMessageId: isFirst ? msg.replyToMessageId : undefined,
+          // plainFallback covers the whole text, so it only stands in for a single-chunk message
+          plainFallback: chunks.length === 1 ? msg.plainFallback : undefined,
+          keyboard: i === chunks.length - 1 && msg.buttons?.length ? choiceKeyboard(msg.buttons) : undefined,
         });
       } catch (err) {
-        if (msg.parseMode && err instanceof Error && err.message?.includes("can't parse entities")) {
-          this.log.warn({ parseMode: msg.parseMode }, "parse failed in send, falling back to plain text");
-          // plainFallback covers the whole text, so it only stands in for a single-chunk message
-          const fallback = chunks.length === 1 ? msg.plainFallback ?? stripHtml(chunk) : stripHtml(chunk);
-          const fallbackChunks = splitMessage(fallback);
-          sent = await this.bot.api.sendMessage(msg.chatId, (fallbackChunks[0] ?? fallback).slice(0, 4096), replyOpts);
-        } else {
-          this.log.error({ error: err, chunk }, "Failed to send message chunk");
-          throw err;
-        }
+        this.log.error({ error: err, chunk }, "Failed to send message chunk");
+        throw err;
       }
       const id = String(sent.message_id);
       ids.push(id);
@@ -240,6 +276,36 @@ export class TelegramAdapter implements ChannelAdapter {
     return ids;
   }
 
+  private split(text: string, parseMode?: "MarkdownV2" | "HTML"): string[] {
+    return parseMode === "HTML" ? splitHtml(text) : splitMessage(text);
+  }
+
+  /** Sends one message, as plain text if Telegram cannot parse its markup. */
+  private async sendChunk(
+    chatId: string,
+    text: string,
+    opts: {
+      parseMode?: "MarkdownV2" | "HTML";
+      replyToMessageId?: string;
+      plainFallback?: string;
+      keyboard?: Array<Array<{ text: string; callback_data: string }>>;
+    },
+  ) {
+    const common = {
+      ...(opts.replyToMessageId
+        ? { reply_parameters: { message_id: Number(opts.replyToMessageId), allow_sending_without_reply: true } }
+        : {}),
+      ...(opts.keyboard ? { reply_markup: { inline_keyboard: opts.keyboard } } : {}),
+    };
+    try {
+      return await this.bot.api.sendMessage(chatId, text, { ...(opts.parseMode ? { parse_mode: opts.parseMode } : {}), ...common });
+    } catch (err) {
+      if (!opts.parseMode || !isParseError(err)) throw err;
+      this.log.warn({ parseMode: opts.parseMode }, "parse failed in send, falling back to plain text");
+      return this.bot.api.sendMessage(chatId, (opts.plainFallback ?? stripHtml(text)).slice(0, 4096), common);
+    }
+  }
+
   async sendWithButtons(
     chatId: string,
     text: string,
@@ -251,36 +317,24 @@ export class TelegramAdapter implements ChannelAdapter {
     const keyboard = buttonGrid.map((row) =>
       row.map((btn) => ({ text: btn.text, callback_data: btn.data })),
     );
-    const replyOpts = replyToMessageId
-      ? { reply_parameters: { message_id: Number(replyToMessageId), allow_sending_without_reply: true } }
-      : {};
-    const parseOpts = parseMode ? { parse_mode: parseMode } : {};
-
-    try {
-      const sent = await this.bot.api.sendMessage(chatId, text, {
-        ...parseOpts,
-        ...replyOpts,
-        reply_markup: { inline_keyboard: keyboard },
+    // The buttons go below the end of a long text
+    const chunks = this.split(text, parseMode);
+    let id = "";
+    for (let i = 0; i < chunks.length; i++) {
+      const replyTo = i === 0 ? replyToMessageId : undefined;
+      const sent = await this.sendChunk(chatId, chunks[i], {
+        parseMode,
+        replyToMessageId: replyTo,
+        plainFallback: chunks.length === 1 ? plainFallback : undefined,
+        keyboard: i === chunks.length - 1 ? keyboard : undefined,
       });
-      const id = String(sent.message_id);
-      this.recordOutbound(chatId, id, text, replyToMessageId);
-      return id;
-    } catch (err) {
-      if (parseMode && err instanceof Error && err.message?.includes("can't parse entities")) {
-        this.log.warn({ parseMode }, "parse failed in sendWithButtons, falling back to plain text");
-        const fallback = plainFallback ?? stripHtml(text);
-        const sent = await this.bot.api.sendMessage(chatId, fallback.slice(0, 4096), {
-          ...replyOpts,
-          reply_markup: { inline_keyboard: keyboard },
-        });
-        const id = String(sent.message_id);
-        this.recordOutbound(chatId, id, fallback, replyToMessageId);
-        return id;
-      }
-      throw err;
+      id = String(sent.message_id);
+      this.recordOutbound(chatId, id, chunks[i], replyTo);
     }
+    return id;
   }
 
+  /** Rejects if the message could not be edited, so that the caller can send the text as a new one. */
   async editMessage(
     chatId: string,
     messageId: string,
@@ -290,63 +344,38 @@ export class TelegramAdapter implements ChannelAdapter {
     plainFallback?: string,
     opts: { transient?: boolean } = {},
   ): Promise<void> {
-    const chunks = splitMessage(text);
-    const firstChunk = chunks[0] || text;
-    const replyMarkup = buttons && buttons.length > 0
-      ? {
-          inline_keyboard: [
-            buttons.map((b) => ({ text: b, callback_data: b })),
-          ],
-        }
-      : undefined;
-    const parseOpts = parseMode ? { parse_mode: parseMode } : {};
+    const chunks = this.split(text, parseMode);
+    const firstChunk = chunks[0];
+    const keyboard = buttons && buttons.length > 0 ? choiceKeyboard(buttons) : undefined;
+    // Below the end of a long text
+    const replyMarkup = keyboard && chunks.length === 1 ? { inline_keyboard: keyboard } : undefined;
+    const edit = async (content: string, mode?: "MarkdownV2" | "HTML") => {
+      try {
+        await this.bot.api.editMessageText(chatId, Number(messageId), content, {
+          ...(mode ? { parse_mode: mode } : {}),
+          reply_markup: replyMarkup,
+        });
+        if (!opts.transient) this.recordEdit(chatId, messageId, content);
+      } catch (err) {
+        if (!isNotModified(err)) throw err;
+      }
+    };
 
     try {
-      await this.bot.api.editMessageText(chatId, Number(messageId), firstChunk, {
-        ...parseOpts,
-        reply_markup: replyMarkup,
-      });
-      if (!opts.transient) this.recordEdit(chatId, messageId, firstChunk);
+      await edit(firstChunk, parseMode);
     } catch (err) {
-      if (err instanceof Error && err.message?.includes("message is not modified")) return;
-      if (parseMode && err instanceof Error && err.message?.includes("can't parse entities")) {
-        this.log.warn({ parseMode }, "parse failed in editMessage, falling back to plain text");
-        const fallbackText = (plainFallback ?? stripHtml(firstChunk)).slice(0, 4096);
-        try {
-          await this.bot.api.editMessageText(chatId, Number(messageId), fallbackText, {
-            reply_markup: replyMarkup,
-          });
-          if (!opts.transient) this.recordEdit(chatId, messageId, fallbackText);
-        } catch (e2: unknown) {
-          if (e2 instanceof Error && !e2.message?.includes("message is not modified")) throw e2;
-        }
-      } else if (plainFallback) {
-        try {
-          const fallbackChunks = splitMessage(plainFallback);
-          await this.bot.api.editMessageText(chatId, Number(messageId), fallbackChunks[0] || plainFallback, {
-            reply_markup: replyMarkup,
-          });
-          if (!opts.transient) this.recordEdit(chatId, messageId, fallbackChunks[0] || plainFallback);
-        } catch {
-          // Ignore
-        }
-      }
+      if (!parseMode || !isParseError(err)) throw err;
+      this.log.warn({ parseMode }, "parse failed in editMessage, falling back to plain text");
+      const plain = chunks.length === 1 ? plainFallback : undefined;
+      await edit((plain ?? stripHtml(firstChunk)).slice(0, 4096));
     }
 
-    if (chunks.length > 1) {
-      for (let i = 1; i < chunks.length; i++) {
-        try {
-          const sent = await this.bot.api.sendMessage(chatId, chunks[i], parseOpts);
-          this.recordOutbound(chatId, String(sent.message_id), chunks[i]);
-        } catch (err) {
-          if (parseMode && err instanceof Error && err.message?.includes("can't parse entities")) {
-            const fallback = stripHtml(chunks[i]);
-            const sent = await this.bot.api.sendMessage(chatId, fallback.slice(0, 4096));
-            this.recordOutbound(chatId, String(sent.message_id), fallback);
-          } else {
-            // Ignore
-          }
-        }
+    for (let i = 1; i < chunks.length; i++) {
+      try {
+        const sent = await this.sendChunk(chatId, chunks[i], { parseMode, keyboard: i === chunks.length - 1 ? keyboard : undefined });
+        this.recordOutbound(chatId, String(sent.message_id), chunks[i]);
+      } catch (err) {
+        this.log.error({ error: err, chatId, part: i + 1, parts: chunks.length }, "Failed to send part of a long reply");
       }
     }
   }
@@ -400,13 +429,7 @@ export class TelegramAdapter implements ChannelAdapter {
     if (!resp.ok) throw new Error(`Failed to download: ${resp.status}`);
 
     const buffer = Buffer.from(await resp.arrayBuffer());
-    const ext = filePath.includes(".") ? filePath.slice(filePath.lastIndexOf(".")) : "";
-    const ts = Date.now();
-    const idSuffix = fileId.slice(-8);
-    const baseName = fileName
-      ? fileName.replace(/(\.[^.]+)$/, `_${ts}_${idSuffix}$1`).replace(/^([^.]+)$/, `$1_${ts}_${idSuffix}`)
-      : `${ts}_${idSuffix}${ext}`;
-    const localPath = join(destDir, baseName);
+    const localPath = downloadPath(destDir, fileName ?? filePath);
 
     mkdirSync(destDir, { recursive: true });
     writeFileSync(localPath, buffer);

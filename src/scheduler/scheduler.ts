@@ -1,3 +1,4 @@
+import { AsyncResource } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type { Logger } from "pino";
 import { EngineTypeSchema } from "../config/schema.js";
@@ -36,8 +37,14 @@ export class Scheduler {
   private jobs = new Map<string, CronJob>();
   private running = new Map<string, Promise<void>>();
   private timer?: ReturnType<typeof setTimeout>;
+  // Bound here, or due tasks would post to the forum topic of whichever chat command set the timer last
+  private onTimer = AsyncResource.bind(() => this.tick());
   private started = false;
   private log: Logger;
+  // Due runs waiting for a free slot, by job id, with the time they were due
+  private waitingRuns = new Map<string, number>();
+  // One-shot jobs cut off by a gateway restart, to tell their chats about
+  private interrupted: CronJob[] = [];
 
   constructor(private opts: SchedulerOptions) {
     this.log = opts.log.child({ module: "scheduler" });
@@ -46,7 +53,10 @@ export class Scheduler {
       if (job.enabled && job.state.nextRunAt === undefined) {
         if (job.schedule.kind === "at") {
           // A one-shot job that already started once (e.g. the gateway died mid-run) is done
-          if (job.state.runCount > 0) continue;
+          if (job.state.runCount > 0) {
+            this.interrupted.push(job);
+            continue;
+          }
           job.state.nextRunAt = job.schedule.at;
         } else {
           job.state.nextRunAt = computeNextRun(job.schedule, now);
@@ -59,6 +69,12 @@ export class Scheduler {
   start(): void {
     this.started = true;
     this.log.info({ jobs: this.jobs.size }, "Scheduler started");
+    if (this.interrupted.length > 0) this.persist();
+    for (const job of this.interrupted.splice(0)) {
+      this.opts
+        .notify?.(job, `Scheduled task "${job.name}" was cut off by a gateway restart and may not have finished. Schedule it again if you still need it.`)
+        .catch((err) => this.log.warn({ error: err, jobId: job.id }, "Failed to send scheduler notification"));
+    }
     this.kick();
   }
 
@@ -163,6 +179,10 @@ export class Scheduler {
       const scheduleError = validateSchedule(patch.schedule, { now, minIntervalMs: this.opts.getSettings().minIntervalMs });
       if (scheduleError) return { error: scheduleError };
     }
+    const schedule = patch.schedule ?? job.schedule;
+    if (patch.enabled && !job.enabled && schedule.kind === "at" && schedule.at <= now) {
+      return { error: "its time has passed; set a new time first" };
+    }
 
     if (patch.name !== undefined) job.name = normalizeName(patch.name, patch.prompt ?? job.prompt);
     if (patch.prompt !== undefined) job.prompt = patch.prompt;
@@ -191,6 +211,7 @@ export class Scheduler {
 
   remove(id: string): boolean {
     if (!this.jobs.delete(id)) return false;
+    this.waitingRuns.delete(id);
     this.opts.store.deleteRuns(id);
     this.persist();
     this.log.info({ jobId: id }, "Scheduled task removed");
@@ -209,7 +230,7 @@ export class Scheduler {
   private kick(): void {
     if (!this.started) return;
     if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => this.tick(), 0);
+    this.timer = setTimeout(this.onTimer, 0);
   }
 
   private tick(): void {
@@ -229,11 +250,16 @@ export class Scheduler {
         const scheduledAt = job.state.nextRunAt!;
         if (this.running.has(job.id)) {
           this.skip(job, scheduledAt, now, "Previous run was still in progress");
-        } else if (job.schedule.kind === "cron" && now - scheduledAt > settings.catchUpGraceMs) {
+        } else if (
+          job.schedule.kind === "cron" &&
+          now - scheduledAt > settings.catchUpGraceMs &&
+          this.waitingRuns.get(job.id) !== scheduledAt
+        ) {
           // Never replay a backlog: run late only within the grace window, otherwise wait for the next slot
           this.skip(job, scheduledAt, now, "Missed while the gateway was offline or asleep");
         } else if (this.running.size >= settings.maxConcurrent) {
           waiting = true;
+          this.waitingRuns.set(job.id, scheduledAt);
         } else {
           this.fire(job, "schedule", scheduledAt);
         }
@@ -252,7 +278,7 @@ export class Scheduler {
         delay = Math.min(delay, next - now);
       }
     }
-    this.timer = setTimeout(() => this.tick(), delay);
+    this.timer = setTimeout(this.onTimer, delay);
   }
 
   private skip(job: CronJob, scheduledAt: number, now: number, reason: string): void {
@@ -273,6 +299,7 @@ export class Scheduler {
 
   private fire(job: CronJob, trigger: CronTrigger, scheduledAt: number): void {
     const startedAt = Date.now();
+    this.waitingRuns.delete(job.id);
     job.state.runCount += 1;
     if (trigger === "schedule") {
       job.state.nextRunAt = computeNextRun(job.schedule, Math.max(startedAt, scheduledAt));
@@ -309,8 +336,9 @@ export class Scheduler {
     // The job may have been deleted while it was running
     if (this.jobs.get(job.id) !== job) return;
 
-    // One-shot jobs are done after their run, whatever the outcome (the result was already posted to the chat)
-    if (job.schedule.kind === "at") {
+    // One-shot jobs are done after their run, whatever the outcome (the result was already posted to the chat).
+    // One that still has its time ahead was only tried out with "run now", or rescheduled during this run.
+    if (job.schedule.kind === "at" && (job.state.nextRunAt === undefined || job.state.nextRunAt <= run.startedAt)) {
       this.remove(job.id);
       return;
     }

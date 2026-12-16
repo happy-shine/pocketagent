@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, realpathSync, renameSync, statSync } from "node:fs";
 import { resolve, dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { parse as parseYaml, parseDocument, stringify as stringifyYaml } from "yaml";
@@ -30,13 +30,34 @@ export function parseConfig(yamlStr: string): GatewayConfig {
   return configSchema.parse(raw) as GatewayConfig;
 }
 
+/** Where the config is read from unless a path is given. It stays there even if gateway.dataDir points elsewhere. */
+export function defaultConfigPath(): string {
+  return resolve(process.env.POCKETAGENT_HOME ?? join(homedir(), ".pocketagent"), "config.yaml");
+}
+
+/**
+ * Replaces the config file in one step, so a reader (the gateway's watcher, another `pa` command) never sees half of
+ * it. A symlinked config stays a symlink. The file holds bot tokens: a new one is readable by its owner only.
+ */
+export function writeConfigFile(configPath: string, text: string): void {
+  let target = configPath;
+  let mode = 0o600;
+  if (existsSync(configPath)) {
+    target = realpathSync(configPath);
+    mode = statSync(target).mode & 0o777;
+  } else {
+    mkdirSync(dirname(configPath), { recursive: true });
+  }
+  const tmp = `${target}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { encoding: "utf-8", mode });
+  renameSync(tmp, target);
+}
+
 export function loadConfig(configPath?: string): GatewayConfig {
-  const resolvedPath = configPath
-    ?? resolve(process.env.POCKETAGENT_HOME ?? join(homedir(), ".pocketagent"), "config.yaml");
+  const resolvedPath = configPath ?? defaultConfigPath();
 
   if (!existsSync(resolvedPath)) {
-    mkdirSync(dirname(resolvedPath), { recursive: true });
-    writeFileSync(resolvedPath, DEFAULT_CONFIG);
+    writeConfigFile(resolvedPath, DEFAULT_CONFIG);
     console.log(`Created default config at ${resolvedPath}`);
     console.log(`Edit it to add your bot token under bots[], then run: pocketagent start`);
   }
@@ -53,7 +74,6 @@ export function resolveDataDir(config: GatewayConfig): string {
 export function resolveBots(config: GatewayConfig): ResolvedBotConfig[] {
   const defaultPolicy = config.auth.defaultPolicy;
   const defaultEngine = config.defaultEngine ?? config.engine ?? config.engines.default ?? "claude";
-  const defaultExtraArgs = config.engines[defaultEngine]?.extraArgs ?? [];
 
   let rawBots: BotConfig[];
 
@@ -115,7 +135,9 @@ export function resolveBots(config: GatewayConfig): ResolvedBotConfig[] {
     }
 
     const dmPolicy = (bot.dmPolicy ?? bot.auth?.dmPolicy ?? defaultPolicy) as "open" | "pairing" | "allowlist" | "disabled";
-    const groupPolicy = (bot.groupPolicy ?? bot.auth?.groupPolicy ?? defaultPolicy) as "open" | "pairing" | "allowlist" | "disabled";
+    // A Discord channel is checked like a group, so guildPolicy has to count there too
+    const guildPolicyAsGroup = channel === "discord" ? bot.guildPolicy ?? bot.auth?.guildPolicy : undefined;
+    const groupPolicy = (bot.groupPolicy ?? bot.auth?.groupPolicy ?? guildPolicyAsGroup ?? defaultPolicy) as "open" | "pairing" | "allowlist" | "disabled";
     const guildPolicy = (bot.guildPolicy ?? bot.auth?.guildPolicy ?? defaultPolicy) as "open" | "pairing" | "allowlist" | "disabled";
 
     const allowFrom = bot.allowFrom ?? bot.auth?.allowFrom ?? [];
@@ -170,7 +192,8 @@ export function resolveBots(config: GatewayConfig): ResolvedBotConfig[] {
       engine,
       model: bot.model ?? defaultModel,
       effort: bot.effort ?? defaultEffort,
-      extraArgs: bot.extraArgs ?? defaultExtraArgs,
+      // Only the bot's own: each engine's adapter adds its engines.<name>.extraArgs itself
+      extraArgs: bot.extraArgs ?? [],
       dmPolicy,
       groupPolicy,
       guildPolicy,
@@ -235,13 +258,40 @@ export function syncPairingToConfig(
     }
 
     if (modified) {
-      writeFileSync(configPath, doc.toString());
+      writeConfigFile(configPath, doc.toString());
       return true;
     }
   } catch {
     // Non-fatal if config rewrite fails
   }
   return false;
+}
+
+/**
+ * The config the dashboard sends back has ${VAR} references already expanded. Puts the references from the current
+ * file back wherever a value is unchanged, so secrets kept in the environment do not end up in config.yaml.
+ */
+function restoreEnvRefs(value: unknown, currentYaml: string): unknown {
+  const refs = new Map<string, string>();
+  const collect = (node: unknown): void => {
+    if (typeof node === "string") {
+      const expanded = expandEnvVars(node);
+      if (expanded !== node && expanded) refs.set(expanded, node);
+    } else if (node && typeof node === "object") {
+      Object.values(node).forEach(collect);
+    }
+  };
+  try {
+    collect(parseYaml(currentYaml));
+  } catch {}
+  if (refs.size === 0) return value;
+  const restore = (node: unknown): unknown => {
+    if (typeof node === "string") return refs.get(node) ?? node;
+    if (Array.isArray(node)) return node.map(restore);
+    if (node && typeof node === "object") return Object.fromEntries(Object.entries(node).map(([k, v]) => [k, restore(v)]));
+    return node;
+  };
+  return restore(value);
 }
 
 export function saveConfig(
@@ -258,12 +308,13 @@ export function saveConfig(
       rawObj = parseYaml(expanded);
     } else {
       rawObj = input;
-      yamlStr = stringifyYaml(rawObj, { indent: 2 });
+      const current = existsSync(configPath) ? readFileSync(configPath, "utf-8") : "";
+      yamlStr = stringifyYaml(restoreEnvRefs(rawObj, current), { indent: 2 });
     }
 
     const validated = configSchema.parse(rawObj) as GatewayConfig;
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(configPath, yamlStr, "utf-8");
+    resolveBots(validated); // also refuses what only shows up there, such as two bots sharing a token
+    writeConfigFile(configPath, yamlStr);
     return { ok: true, config: validated, yaml: yamlStr };
   } catch (err) {
     return {

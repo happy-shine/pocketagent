@@ -1,3 +1,4 @@
+import type { LineReader } from "./line-reader.js";
 import type { ChildProcess } from "node:child_process";
 import type { Session, EngineType } from "../sessions/types.js";
 import type { MemorySnapshot } from "../memory/store.js";
@@ -65,6 +66,8 @@ export interface EngineRuntimeConfig {
   codex?: {
     sandbox: "read-only" | "workspace-write" | "danger-full-access";
     approvalPolicy: "untrusted" | "on-request" | "never";
+    // Keep one `codex app-server` per conversation instead of a `codex exec` per message
+    appServer?: boolean;
   };
 }
 
@@ -88,6 +91,12 @@ export interface EngineProcess {
   workspaceDir: string;
   // The shared memory as written into the workspace's instruction file when the process was set up
   promptMemory?: MemorySnapshot;
+  // For CLIs that stay up between turns: their output, latest stderr and the settings they were started with
+  output?: LineReader;
+  stderr?: () => string;
+  settings?: string;
+  // Cost the process reported so far; it reports the total of all its turns
+  costUsd?: number;
 }
 
 export interface EngineAdapter {

@@ -35,7 +35,7 @@ While some tools offer official remote features or web interfaces, they come wit
                               │
                               ▼
              PocketAgent Gateway (Local Daemon)
-               ├─ 6-digit Pairing Security Gate
+               ├─ Pairing Code Security Gate
                ├─ Universal Conversation Ledger
                ├─ 4-CLI Skill Hub (~/.pocketagent/skills)
                └─ Web Dashboard (http://127.0.0.1:18790)
@@ -61,7 +61,7 @@ While some tools offer official remote features or web interfaces, they come wit
 - **4-CLI Unified Skill Hub**: Manage custom extension skills centrally in `~/.pocketagent/skills/`. Skills are automatically symlinked across Claude, Codex, AGY, and Grok, eliminating the need to maintain separate tool definitions for each engine.
 - **Multi-Bot, Group Collaboration & Multi-Channel**: Run multiple Telegram and Discord bots concurrently on a single gateway across DMs and group channels. Group members share conversation context and host CLI subscriptions; each bot can be configured with its own default engine, model, reasoning effort, and custom system prompt (`SOUL.md`).
 - **Local Web Dashboard**: Built-in minimalist console at `http://127.0.0.1:18790` for live status monitoring, configuration hot reload (`Cmd+S`), workspace and file inspection, turn-by-turn dialogue logs, and online skill editing.
-- **100% Local & Secure**: Operates strictly on your own hardware without third-party cloud intermediaries. New conversations require approving a 6-digit pairing code in the terminal before gaining access.
+- **100% Local & Secure**: Operates strictly on your own hardware without third-party cloud intermediaries. New conversations require approving an 8-character pairing code in the terminal before gaining access.
 
 ---
 
@@ -155,11 +155,11 @@ pa start -f
 
 ### 6. Device Pairing
 
-When you first message the bot on Telegram or Discord, it will reply with a 6-digit pairing code (e.g. `123456`).  
+When you first message the bot on Telegram or Discord, it will reply with an 8-character pairing code (e.g. `K7M2XQ9A`).  
 Approve it in your terminal (or via the Web Dashboard):
 
 ```bash
-pa pairing approve 123456
+pa pairing approve K7M2XQ9A
 ```
 
 ---

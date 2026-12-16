@@ -195,11 +195,12 @@ export class SessionManager {
     return session;
   }
 
-  switchTo(chatId: string, index: number): Session | null {
+  /** Switches to a session by the number shown to users (#3), which is not its position once others were deleted. */
+  switchTo(chatId: string, sessionNum: number): Session | null {
     const state = this.chats.get(chatId);
     if (!state) return null;
 
-    const target = state.sessions[index - 1];
+    const target = state.sessions.find((s) => s.sessionNum === sessionNum);
     if (!target) return null;
 
     for (const s of state.sessions) {

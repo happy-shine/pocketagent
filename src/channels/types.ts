@@ -39,6 +39,8 @@ export interface OutboundMessage {
   plainFallback?: string;
   replyToMessageId?: string;
   attachments?: OutboundAttachment[];
+  // Buttons below the text; pressing one sends its label as a message
+  buttons?: string[];
   // A status message (the progress card) that is edited and deleted while a turn runs: not chat history
   transient?: boolean;
 }
@@ -76,6 +78,7 @@ export interface ChannelAdapter {
   /** Like send, but returns the ids of every chat message it produced (a long text is split into several). */
   sendMessages?(msg: OutboundMessage): Promise<string[]>;
   sendWithButtons?(chatId: string, text: string, buttons: InlineButton[][]): Promise<string>;
+  /** Rejects if the message could not be edited (it was deleted, say), so that the caller can send a new one. */
   editMessage(
     chatId: string,
     messageId: string,

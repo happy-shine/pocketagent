@@ -94,6 +94,7 @@ export class EngineManager {
       codex: {
         sandbox: config.engines.codex.sandbox,
         approvalPolicy: config.engines.codex.approvalPolicy,
+        appServer: config.engines.codex.appServer,
       },
     };
     this.adapters.set("codex", new CodexEngineAdapter(codexConfig, this.log));
@@ -252,6 +253,7 @@ export class EngineManager {
       codex: {
         sandbox: config.engines.codex.sandbox,
         approvalPolicy: config.engines.codex.approvalPolicy,
+        appServer: config.engines.codex.appServer,
       },
     });
 

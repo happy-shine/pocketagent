@@ -1,12 +1,12 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, existsSync, writeFileSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { createInterface } from "node:readline";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
 import { buildSystemPromptParts, splitRuleChunks } from "../prompt.js";
-import { handleProcessErrors } from "../process-errors.js";
+import { LineReader } from "../line-reader.js";
+import { collectStderr, describeExit, handleProcessErrors, terminate } from "../process-errors.js";
 import { TextBlocks } from "../text-blocks.js";
 import type {
   BotIdentity,
@@ -49,6 +49,9 @@ function writeClaudeWorkspaceRules(sessionDir: string, systemParts: string[]): v
   }
 }
 
+// How long Claude Code gets to end a turn it was asked to interrupt before its process is ended
+const CLAUDE_INTERRUPT_GRACE_MS = 10_000;
+
 // Claude Code takes an auto-compact window of 100k tokens at least and reads a smaller one as 100k, with a warning
 export const CLAUDE_MIN_AUTO_COMPACT_WINDOW = 100_000;
 
@@ -62,11 +65,15 @@ export function claudeContextLimitEnv(contextLimitTokens?: number): Record<strin
   return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(contextLimitTokens, CLAUDE_MIN_AUTO_COMPACT_WINDOW)) };
 }
 
+const RESUME_FAILED_RE = /no conversation found/i;
+
 export class ClaudeEngineAdapter implements EngineAdapter {
   readonly type = "claude" as const;
   readonly supportsSteer = true;
 
   private processes = new Map<string, EngineProcess>();
+  // Sessions whose running turn /stop ended
+  private interrupted = new Set<string>();
   private config: EngineRuntimeConfig;
   private log: Logger;
 
@@ -100,17 +107,6 @@ export class ClaudeEngineAdapter implements EngineAdapter {
   }
 
   acquire(session: Session, botId: string, botExtraArgs?: string[], identity?: BotIdentity): EngineProcess {
-    const existing = this.processes.get(session.sessionId);
-    if (existing && existing.process && !existing.process.killed) {
-      this.refreshWorkspaceRules(existing.workspaceDir, session, botId, identity);
-      this.resetIdleTimer(session.sessionId);
-      return existing;
-    }
-
-    if (this.processes.size >= this.config.maxProcesses) {
-      this.evictOldest();
-    }
-
     const safeChatId = session.chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
     const sessionDir = join(
       this.config.workspaceDir,
@@ -121,11 +117,6 @@ export class ClaudeEngineAdapter implements EngineAdapter {
 
     // Inject prioritized system prompt & skills into CLAUDE.md (and .claude/rules/ if oversized) in workspace
     const memory = this.refreshWorkspaceRules(sessionDir, session, botId, identity);
-    // Only seed memorySeen for a new conversation (or one that never recorded memory); if resuming an existing
-    // conversation after an idle timeout, let takeMemoryUpdate() in sendMessage() surface any memory changes in-turn.
-    if (!session.claudeSessionId || !session.memorySeen?.claude) {
-      markMemorySeen(session, "claude", memory);
-    }
     const nativeMemoryOff = !this.config.nativeMemory;
 
     const args = [
@@ -140,10 +131,6 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     if (memory) {
       // One directory per flag: the option is variadic and would swallow a positional argument after it
       args.push("--add-dir", memory.chat.dir, "--add-dir", memory.bot.dir);
-    }
-
-    if (session.claudeSessionId) {
-      args.push("--resume", session.claudeSessionId);
     }
 
     const isForeignModel = (m?: string) => {
@@ -169,6 +156,31 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       args.push(...botExtraArgs);
     }
 
+    // The process stays up between turns; a model, effort or option changed since takes a new one
+    const settings = JSON.stringify([this.config.binary, args, { nativeMemoryOff, limit: this.config.contextLimitTokens }]);
+    const existing = this.processes.get(session.sessionId);
+    if (existing?.process && !existing.process.killed) {
+      if (existing.busy || existing.settings === settings) {
+        this.resetIdleTimer(session.sessionId);
+        return existing;
+      }
+      this.log.info({ sessionId: session.sessionId }, "Claude settings changed, restarting its process");
+      this.release(session.sessionId);
+    }
+
+    if (this.processes.size >= this.config.maxProcesses) {
+      this.evictOldest();
+    }
+
+    // Only seed memorySeen for a new conversation (or one that never recorded memory); if resuming an existing
+    // conversation after an idle timeout, let takeMemoryUpdate() in sendMessage() surface any memory changes in-turn.
+    if (!session.claudeSessionId || !session.memorySeen?.claude) {
+      markMemorySeen(session, "claude", memory);
+    }
+    if (session.claudeSessionId) {
+      args.push("--resume", session.claudeSessionId);
+    }
+
     this.log.info({ sessionId: session.sessionId, args }, "Spawning Claude process");
     const proc = spawn(this.config.binary, args, {
       stdio: ["pipe", "pipe", "pipe"],
@@ -190,6 +202,11 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       busy: false,
       lastActiveAt: Date.now(),
       workspaceDir: sessionDir,
+      settings,
+      stderr: collectStderr(proc),
+      output: new LineReader(proc.stdout, () => {
+        this.log.debug({ sessionId: session.sessionId }, "Claude wrote something between turns");
+      }),
     };
 
     handleProcessErrors(proc, this.log, session.sessionId, () => {
@@ -199,6 +216,9 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     });
     proc.on("exit", (code, signal) => {
       this.log.info({ sessionId: session.sessionId, code, signal }, "Claude process exited");
+      clearTimeout(ep.idleTimer);
+      // A command it left running may hold the pipe open
+      setTimeout(() => ep.output?.end(), 1000).unref();
       if (this.processes.get(session.sessionId) === ep) {
         this.processes.delete(session.sessionId);
       }
@@ -216,26 +236,46 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     botExtraArgs?: string[],
     identity?: BotIdentity,
   ): AsyncGenerator<EngineEvent> {
+    const outcome = yield* this.runTurn(session, text, botId, botExtraArgs, identity);
+    if (outcome === "resume_failed") {
+      // The conversation is gone (Claude Code deletes old ones): start a new one with a handover of the chat
+      this.log.warn({ sessionId: session.sessionId, claudeSessionId: session.claudeSessionId }, "Claude conversation not found, starting a new one");
+      session.claudeSessionId = undefined;
+      this.release(session.sessionId);
+      yield* this.runTurn(session, text, botId, botExtraArgs, identity);
+    }
+  }
+
+  private async *runTurn(
+    session: Session,
+    text: string,
+    botId: string,
+    botExtraArgs?: string[],
+    identity?: BotIdentity,
+  ): AsyncGenerator<EngineEvent, "ok" | "resume_failed"> {
     const ep = this.acquire(session, botId, botExtraArgs, identity);
-    if (!ep.process || !ep.process.stdin) {
+    if (!ep.process?.stdin || !ep.output) {
       yield { type: "error", message: "Failed to spawn Claude process" };
-      return;
+      return "ok";
     }
 
     ep.busy = true;
     ep.lastActiveAt = Date.now();
     this.clearIdleTimer(session.sessionId);
+    this.interrupted.delete(session.sessionId);
+    const resumed = Boolean(session.claudeSessionId);
+    let answered = false;
 
     // Check for Context Handover
     let fullPrompt = text;
     if (!session.claudeSessionId && session.turns && session.turns.length > 0) {
-      const primer = buildContextHandoverPrimer(session, "claude", ep.workspaceDir);
+      const primer = buildContextHandoverPrimer(session, "claude", ep.workspaceDir, undefined, text);
       if (primer) {
         fullPrompt = `${primer}\n\n${text}`;
       }
     } else if (session.claudeSessionId && session.lastEngine && session.lastEngine !== "claude") {
       // Switched back to Claude: inject delta turns
-      const deltaTurns = getDeltaTurnsForEngine(session, "claude");
+      const deltaTurns = getDeltaTurnsForEngine(session, "claude", text);
       if (deltaTurns.length > 0) {
         const deltaLines = deltaTurns.map(
           (t) => `[${t.role === "assistant" ? `Assistant (${t.engine})` : "User"}]: ${t.text}`,
@@ -252,21 +292,18 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       type: "user",
       message: { role: "user", content: fullPrompt },
     });
+    const lines = ep.output.lines();
     ep.process.stdin.write(payload + "\n");
 
-    const rl = createInterface({ input: ep.process.stdout!, crlfDelay: Infinity });
     const blocks = new TextBlocks();
     let hasStreamedDeltas = false;
     let hasStreamedTool = false;
 
     try {
-      for await (const line of rl) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-
+      for await (const line of lines) {
         let event: Record<string, unknown>;
         try {
-          event = JSON.parse(trimmed);
+          event = JSON.parse(line);
         } catch {
           continue;
         }
@@ -319,6 +356,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
           hasStreamedDeltas = true;
           yield blocks.text(currentDelta.text);
         } else if (current.type === "assistant" && current.message) {
+          answered = true;
           const msgUsage = (current.message as any).usage as Record<string, unknown> | undefined;
           if (msgUsage) {
             const ctxTokens =
@@ -365,19 +403,35 @@ export class ClaudeEngineAdapter implements EngineAdapter {
               session.usage.outputTokens = (session.usage.outputTokens ?? 0) + resUsage.output_tokens;
             }
             if (typeof current.total_cost_usd === "number") {
-              session.usage.totalCostUsd = (session.usage.totalCostUsd ?? 0) + current.total_cost_usd;
+              const before = ep.costUsd ?? 0;
+              const cost = current.total_cost_usd;
+              session.usage.totalCostUsd = (session.usage.totalCostUsd ?? 0) + (cost >= before ? cost - before : cost);
+              ep.costUsd = cost;
             }
           }
-          yield {
-            type: "result",
-            result: typeof current.result === "string" ? current.result : undefined,
-            isError: Boolean(current.is_error),
-          };
-          return;
+          const errors = Array.isArray(current.errors) ? current.errors.filter((e) => typeof e === "string").join("\n") : "";
+          const result = typeof current.result === "string" && current.result ? current.result : errors || undefined;
+          if (this.interrupted.delete(session.sessionId)) {
+            yield { type: "result", result: "(Interrupted)", isError: false };
+            return "ok";
+          }
+          if (resumed && !answered && current.is_error && RESUME_FAILED_RE.test(result ?? "")) return "resume_failed";
+          yield { type: "result", result, isError: Boolean(current.is_error) };
+          return "ok";
         }
       }
+
+      // The process ended without a result
+      if (this.interrupted.delete(session.sessionId)) {
+        yield { type: "result", result: "(Interrupted)", isError: false };
+        return "ok";
+      }
+      const message = await describeExit("Claude Code", ep.process, ep.stderr?.() ?? "");
+      if (resumed && !answered && RESUME_FAILED_RE.test(message)) return "resume_failed";
+      yield { type: "error", message };
+      yield { type: "result", isError: true };
+      return "ok";
     } finally {
-      rl.close();
       ep.busy = false;
       ep.lastActiveAt = Date.now();
       this.scheduleIdle(session.sessionId);
@@ -398,6 +452,14 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     });
     try {
       ep.process.stdin.write(msg + "\n");
+      if (request.subtype === "interrupt") {
+        this.interrupted.add(sessionId);
+        const proc = ep.process;
+        setTimeout(() => {
+          // Still set: the turn has not ended. The next one resumes the conversation in a new process.
+          if (this.interrupted.has(sessionId) && this.processes.get(sessionId) === ep && ep.busy) terminate(proc);
+        }, CLAUDE_INTERRUPT_GRACE_MS).unref();
+      }
       return true;
     } catch {
       return false;
@@ -430,18 +492,14 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     const ep = this.processes.get(sessionId);
     if (!ep) return;
     this.clearIdleTimer(sessionId);
-    if (ep.process && !ep.process.killed) {
-      ep.process.kill("SIGTERM");
-    }
+    if (ep.process) terminate(ep.process);
     this.processes.delete(sessionId);
   }
 
   async shutdown(): Promise<void> {
     for (const [id, ep] of this.processes) {
       this.clearIdleTimer(id);
-      if (ep.process && !ep.process.killed) {
-        ep.process.kill("SIGTERM");
-      }
+      if (ep.process) terminate(ep.process);
     }
     this.processes.clear();
   }
@@ -452,10 +510,8 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     if (!ep) return;
     ep.idleTimer = setTimeout(() => {
       this.log.info({ sessionId }, "Claude process idle timeout, terminating");
-      if (ep.process && !ep.process.killed) {
-        ep.process.kill("SIGTERM");
-      }
-      this.processes.delete(sessionId);
+      if (ep.process) terminate(ep.process);
+      if (this.processes.get(sessionId) === ep) this.processes.delete(sessionId);
     }, this.config.idleTimeoutMs);
   }
 
@@ -484,11 +540,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     }
 
     if (oldestId) {
-      const ep = this.processes.get(oldestId);
-      if (ep?.process && !ep.process.killed) {
-        ep.process.kill("SIGTERM");
-      }
-      this.processes.delete(oldestId);
+      this.release(oldestId);
     }
   }
 }

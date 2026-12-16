@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, readdirSync } from "node:fs";
+import { writeFileSync, mkdirSync, existsSync, renameSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { readJsonFile } from "../util/json-file.js";
 import type { ChatSessionState } from "./types.js";
 
 export class SessionStore {
@@ -11,14 +12,7 @@ export class SessionStore {
   }
 
   load(chatId: string): ChatSessionState | null {
-    const path = this.pathFor(chatId);
-    if (!existsSync(path)) return null;
-    try {
-      const data = readFileSync(path, "utf-8");
-      return JSON.parse(data) as ChatSessionState;
-    } catch {
-      return null;
-    }
+    return readJsonFile<ChatSessionState>(this.pathFor(chatId)) ?? null;
   }
 
   save(state: ChatSessionState): void {

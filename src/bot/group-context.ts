@@ -18,6 +18,8 @@ export interface GroupContextInput {
   skip?: ReadonlySet<string>;
 }
 
+const isNumeric = (id: string) => /^\d+$/.test(id);
+
 /**
  * Chat messages to put before a turn's prompt: the recent ones on a session's first turn (or after a gap larger
  * than the history window), otherwise those since the previous turn. Empty when nobody but the bot spoke.
@@ -31,7 +33,11 @@ export function buildGroupContext(input: GroupContextInput): string {
 
   let messages: HistoryMessage[];
   let header = "### Recent Group Chat Context (prior messages leading up to this turn):";
-  const cursorIdx = lastCursor ? prior.findIndex((m) => m.id === lastCursor) : -1;
+  let cursorIdx = lastCursor ? prior.findIndex((m) => m.id === lastCursor) : -1;
+  // Commands and button presses are not in the history, but their ids tell where they were
+  if (cursorIdx === -1 && lastCursor && isNumeric(lastCursor)) {
+    cursorIdx = prior.map((m) => isNumeric(m.id) && BigInt(m.id) < BigInt(lastCursor)).lastIndexOf(true);
+  }
   if (cursorIdx !== -1) {
     messages = prior.slice(cursorIdx + 1);
     header = "### New Group Chat Messages (since last turn):";

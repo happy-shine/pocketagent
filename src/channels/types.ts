@@ -43,6 +43,21 @@ export interface OutboundMessage {
   buttons?: string[];
   // A status message (the progress card) that is edited and deleted while a turn runs: not chat history
   transient?: boolean;
+  // Arrives without a sound; status messages always do
+  silent?: boolean;
+  // A turn's answer: keeps trying for minutes when the network is down
+  important?: boolean;
+  // The text as a Telegram rich message, for what `text` cannot show (tables, foldable parts, great length).
+  // `text` is sent instead when Telegram does not take it.
+  rich?: string;
+}
+
+/** A reply while it is being written, shown in place of the progress card (see ChannelAdapter.sendDraft). */
+export interface DraftContent {
+  text: string;
+  parseMode?: "HTML";
+  plainFallback?: string;
+  rich?: string;
 }
 
 export interface InlineButton {
@@ -102,4 +117,14 @@ export interface ChannelAdapter {
   onCommand(command: string, handler: CommandHandler): void;
   onCallback?(prefix: string, handler: (ctx: any) => Promise<void>): void;
   sendTyping(chatId: string): Promise<void>;
+  /** Whether the chat can show a reply as it is being written. */
+  canDraft?(chatId: string): boolean;
+  /** Shows or updates a draft, which is gone once a message is sent. Rejects if the chat cannot show it. */
+  sendDraft?(chatId: string, draftId: number, content: DraftContent): Promise<void>;
+  /** Names a topic after its task, if whoever opened it gave it no name. */
+  nameThread?(chatId: string, threadId: string, title: string): Promise<void>;
+  /** Called when the user presses the stop button of a draft. */
+  onStopDraft?(handler: (chat: { chatId: string; threadId?: string; senderId: string }) => void): void;
+  /** Runs something whose messages to the chat go to one of its forum topics. */
+  inThread?<T>(chatId: string, threadId: string | undefined, run: () => T): T;
 }

@@ -2,6 +2,7 @@ import type { Bot, Context } from "grammy";
 import type { InboundMessage, MessageHandler, CommandHandler, Attachment } from "../types.js";
 import type { Logger } from "pino";
 import type { MessageStore } from "../../sessions/message-store.js";
+import { richMessageText } from "./rich.js";
 
 interface MediaBuffer {
   startedAt: number;
@@ -173,6 +174,9 @@ export function registerHandlers(
         await ctx.editMessageText(orig.text + `\n\n→ ${data}`, {
           reply_markup: { inline_keyboard: [] },
         });
+      } else if (orig) {
+        // A rich message has no text to add the choice to
+        await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
       }
     } catch {}
 
@@ -407,7 +411,7 @@ export function contextToInbound(ctx: Context): InboundMessage | null {
       replyText = quoteText.text;
       replyIsQuote = true;
     } else {
-      replyText = reply.text ?? reply.caption ?? undefined;
+      replyText = reply.text ?? reply.caption ?? (reply.rich_message ? richMessageText(reply.rich_message) || undefined : undefined);
     }
 
     const r = reply as unknown as Record<string, unknown>;

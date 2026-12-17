@@ -380,7 +380,7 @@ export function dashboardClient() {
   function chatTitle(botId, chatId, channelType) {
     const key = chatKey(botId, chatId);
     if (aliases[key]) return { text: aliases[key], alias: true };
-    const titled = S.sessions.find((s) => s.botId === botId && s.chatId === chatId && s.title);
+    const titled = S.sessions.find((s) => s.botId === botId && s.chatId === chatId && s.title && !s.autoTitle);
     if (titled) return { text: titled.title };
     const kind = chatKind(botId, chatId, channelType);
     if (kind === "dm" && names[key]) return { text: names[key], dm: true };

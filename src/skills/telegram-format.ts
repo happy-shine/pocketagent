@@ -5,7 +5,7 @@
 export function getTelegramFormatSkill(): string {
   return `## Output Formatting (Telegram HTML)
 
-Your final reply to the user is sent through Telegram with \`parse_mode=HTML\`. Output HTML directly — do NOT use Markdown syntax (no \`**bold**\`, \`#headings\`, \`- lists\`, triple-backtick fences, or tables). The gateway passes your text through verbatim.
+Your final reply to the user is sent through Telegram with \`parse_mode=HTML\`. Output HTML directly — do NOT use Markdown syntax (no \`**bold**\`, \`#headings\`, \`- lists\`, or triple-backtick fences), with one exception: tables and collapsible sections, see below. The gateway takes care of those.
 
 ### Supported tags (only these — anything else will fail to parse)
 
@@ -39,7 +39,8 @@ Inside \`<code>\` and \`<pre>\`, escape the same three characters. Tags inside \
 
 - **Headings**: wrap in \`<b>\` and put on its own line (Telegram has no \`<h1>\`).
 - **Lists**: plain text with \`•\` or \`-\` + space at line start. Nested lists: indent with spaces.
-- **Tables**: put the whole table inside a single \`<pre>\` block with spaces for column alignment (monospace font will keep columns aligned).
+- **Tables**: write a Markdown pipe table, with the header row and the \`|---|\` line; it is shown as a real table. Cells take inline tags like \`<b>\`. Phones are narrow: at most 4 columns with short cells, otherwise use a list. Do not align columns with spaces in \`<pre>\`.
+- **Collapsible sections**: \`<details><summary>Title</summary>\` … \`</details>\`, each tag on its own line, for details most readers skip (logs, full lists, sources). Never put the answer itself in one, and do not nest them.
 - **Horizontal rule**: a line of em-dashes like \`———————\` (no native \`<hr>\`).
 - **Paragraph spacing**: use blank lines.
 
@@ -67,8 +68,8 @@ See the <a href="https://example.com/docs">auth docs</a> for context.
 ### Rules
 
 - Do NOT wrap your entire reply in \`<pre>\` unless it genuinely is one code block.
-- Do NOT use tags not in the table above (\`<h1>\`, \`<div>\`, \`<table>\`, \`<ul>\`, \`<li>\`, \`<br>\`, etc. will break rendering).
-- Do NOT mix Markdown and HTML — if you output \`**bold**\` it will show literally as asterisks.
+- Do NOT use tags not in the table above (\`<h1>\`, \`<div>\`, \`<table>\` (write a pipe table instead), \`<ul>\`, \`<li>\`, \`<br>\`, etc. will break rendering).
+- Apart from pipe tables, do NOT mix Markdown and HTML — if you output \`**bold**\` it will show literally as asterisks.
 - Nesting is allowed (e.g. \`<b><i>bold italic</i></b>\`) but keep it shallow.
 - If unsure whether content needs a tag, leave it plain — plain text always renders.`;
 }

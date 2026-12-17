@@ -4,6 +4,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
+import { HANDOVER_NOTE_PROMPT, saveHandoverNote } from "../../sessions/handover-note.js";
 import { buildSystemPromptParts, splitRuleChunks } from "../prompt.js";
 import { LineReader } from "../line-reader.js";
 import { collectStderr, describeExit, handleProcessErrors, terminate } from "../process-errors.js";
@@ -25,6 +26,8 @@ import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../m
 // context on its own near 270k tokens, mid-task, after which it loses track of the task and of its instructions;
 // starting over between turns, with a handover of the recent conversation, avoids that.
 export const AGY_ROTATE_CONTEXT_TOKENS = 150_000;
+// How long the old conversation gets to write its handover note; a message sent meanwhile waits for it
+const HANDOVER_NOTE_TIMEOUT_MS = 60_000;
 // Antigravity truncates any single rule file (AGENTS.md or .agents/rules/*.md) past 24,000 bytes.
 // Keep each generated rule file under 23,000 bytes and spill excess sections into .agents/rules/pa-overflow-*.md.
 export const AGY_MAX_RULE_FILE_BYTES = 23_000;
@@ -95,6 +98,8 @@ export class AgyEngineAdapter implements EngineAdapter {
   private processes = new Map<string, EngineProcess>();
   // Sessions whose running turn /stop ended
   private interrupted = new Set<string>();
+  // Conversations that were replaced and are writing a note for their successor, per session
+  private handovers = new Map<string, { done: Promise<void>; proc: ChildProcess; awaited?: boolean }>();
   private config: EngineRuntimeConfig;
   private log: Logger;
 
@@ -253,6 +258,15 @@ export class AgyEngineAdapter implements EngineAdapter {
     botExtraArgs?: string[],
     identity?: BotIdentity,
   ): AsyncGenerator<EngineEvent> {
+    const handover = this.handovers.get(session.sessionId);
+    if (handover) {
+      handover.awaited = true;
+      await handover.done;
+      if (this.interrupted.delete(session.sessionId)) {
+        yield { type: "result", result: "(Interrupted)", isError: false };
+        return;
+      }
+    }
     const ep = this.acquire(session, botId, botExtraArgs, identity);
     if (!ep.process?.stdin || !ep.output) {
       yield { type: "error", message: "Failed to spawn Agy process" };
@@ -307,6 +321,7 @@ export class AgyEngineAdapter implements EngineAdapter {
     let turnOutputTokens = 0;
     let lastUsageStepKey: unknown;
     let hasStreamedText = false;
+    let finished = false;
 
     try {
       for await (const line of lines) {
@@ -395,6 +410,7 @@ export class AgyEngineAdapter implements EngineAdapter {
             yield { type: "result", result: "(Interrupted)", isError: false };
             return;
           }
+          finished = true;
           const resObj = (event.result ?? {}) as Record<string, unknown>;
           const responseText = typeof resObj.response === "string" ? resObj.response : undefined;
           const errorText = typeof resObj.error === "string" && resObj.error.trim() ? resObj.error.trim() : undefined;
@@ -450,9 +466,55 @@ export class AgyEngineAdapter implements EngineAdapter {
         // The new conversation gets the recent chat again, not just what was said since this turn
         session.lastContextMessageId = undefined;
         if (session.memorySeen) delete session.memorySeen.agy;
-        this.release(session.sessionId);
+        if (finished && this.processes.get(session.sessionId) === ep) this.startHandoverNote(ep);
+        else this.release(session.sessionId);
       }
     }
+  }
+
+  /**
+   * Has a conversation that is being replaced write down what its successor needs. Its process is no longer the
+   * session's and ends with the note.
+   */
+  private startHandoverNote(ep: EngineProcess): void {
+    const { sessionId } = ep;
+    const proc = ep.process!;
+    this.clearIdleTimer(sessionId);
+    this.processes.delete(sessionId);
+    const timer = setTimeout(() => terminate(proc), HANDOVER_NOTE_TIMEOUT_MS);
+    const done = this.readHandoverNote(ep)
+      .then((note) => {
+        const saved = note !== undefined && saveHandoverNote(ep.workspaceDir, note);
+        this.log.info({ sessionId, chars: note?.length, saved }, "Agy handover note");
+      })
+      .catch((err) => this.log.warn({ sessionId, error: err }, "Agy wrote no handover note"))
+      .finally(() => {
+        clearTimeout(timer);
+        terminate(proc);
+        if (this.handovers.get(sessionId)?.proc === proc) this.handovers.delete(sessionId);
+      });
+    this.handovers.set(sessionId, { done, proc });
+  }
+
+  private async readHandoverNote(ep: EngineProcess): Promise<string | undefined> {
+    const lines = ep.output!.lines();
+    ep.process!.stdin!.write(JSON.stringify({ event: "user", message: { content: HANDOVER_NOTE_PROMPT } }) + "\n");
+    let note = "";
+    for await (const line of lines) {
+      let event: any;
+      try {
+        event = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      const type = event.event ?? event.type;
+      const step = event.step_update;
+      // It was told not to act; nobody would see what it does
+      if (type === "step_update" && step?.step_type === "tool") return undefined;
+      if (type === "step_update" && step?.step_type === "agent_response" && typeof step.text_delta === "string") note += step.text_delta;
+      if (type === "result") return note || (typeof event.result?.response === "string" ? event.result.response : undefined);
+    }
+    return undefined;
   }
 
   /**
@@ -461,6 +523,12 @@ export class AgyEngineAdapter implements EngineAdapter {
    */
   sendControl(sessionId: string, request: Record<string, unknown>): boolean {
     if (request.subtype !== "interrupt") return false;
+    const handover = this.handovers.get(sessionId);
+    if (handover?.awaited) {
+      this.interrupted.add(sessionId);
+      terminate(handover.proc);
+      return true;
+    }
     const ep = this.processes.get(sessionId);
     if (!ep?.busy || !ep.process || ep.process.exitCode !== null || ep.process.signalCode !== null) {
       return false;
@@ -497,6 +565,8 @@ export class AgyEngineAdapter implements EngineAdapter {
   }
 
   release(sessionId: string): void {
+    const handover = this.handovers.get(sessionId);
+    if (handover) terminate(handover.proc);
     const ep = this.processes.get(sessionId);
     if (!ep) return;
     this.clearIdleTimer(sessionId);
@@ -505,6 +575,7 @@ export class AgyEngineAdapter implements EngineAdapter {
   }
 
   async shutdown(): Promise<void> {
+    for (const { proc } of this.handovers.values()) terminate(proc);
     for (const [id, ep] of this.processes) {
       this.clearIdleTimer(id);
       if (ep.process) terminate(ep.process);

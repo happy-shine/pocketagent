@@ -173,10 +173,9 @@ for await (const _line of createInterface({ input: process.stdin })) {
     for await (const ev of streamAdapter.sendMessage(session, "go", "bot1")) events.push(ev);
     await streamAdapter.shutdown();
 
-    expect(events.filter((e) => e.type === "text")).toEqual([
-      { type: "text", text: "Starting " },
-      { type: "text", text: "stream." },
-    ]);
+    // The pieces are only for show; the whole block is the text
+    expect(events.filter((e) => e.type === "preview").map((e: any) => e.text)).toEqual(["Starting ", "Starting stream."]);
+    expect(events.filter((e) => e.type === "text")).toEqual([{ type: "text", text: "Starting stream." }]);
     expect(events.filter((e) => e.type === "tool_started")).toEqual([
       { type: "tool_started", name: "Bash", detail: '{"command":"git status"}' },
     ]);
@@ -253,8 +252,8 @@ describe("chat turns with interim text", () => {
     }, {}, "discord");
     await run(bot, channel);
     expect(sends(channel)).toEqual([
-      { chatId: "42", text: "Creating the worktree first.", replyToMessageId: "101" },
-      { chatId: "42", text: "The worktree is ready.", replyToMessageId: "101", parseMode: undefined, plainFallback: undefined },
+      { chatId: "42", text: "Creating the worktree first.", replyToMessageId: "101", silent: true },
+      { chatId: "42", text: "The worktree is ready.", replyToMessageId: "101", important: true },
     ]);
   });
 
@@ -423,8 +422,10 @@ describe("ProgressTracker interim posts", () => {
     expect(channel.send.mock.calls[2][0].text).toContain("Bash: ls");
 
     await tracker.finish("Final answer.");
-    expect(channel.editMessage).toHaveBeenLastCalledWith("42", "m3", "Final answer.", undefined, undefined, undefined);
-    expect(channel.send).toHaveBeenCalledTimes(3);
+    // m4: the answer, as a message of its own so that it makes a sound; then the progress message goes
+    expect(channel.send.mock.calls[3][0]).toMatchObject({ text: "Final answer.", important: true });
+    expect(channel.send.mock.calls[3][0].silent).toBeUndefined();
+    expect(channel.deleteMessage).toHaveBeenLastCalledWith("42", "m3");
   });
 
   it("reposts the progress message below external messages sent via repostBelow", async () => {

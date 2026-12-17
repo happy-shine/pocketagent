@@ -14,6 +14,7 @@ import { MessageStore } from "../sessions/message-store.js";
 import { SkillRegistry } from "../skills/index.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { CronStore } from "../scheduler/store.js";
+import { parseConversationId } from "../sessions/conversation.js";
 import { cronSessionId, formatTime, parseScheduleInput, scheduleTimezone } from "../scheduler/schedule.js";
 import type { CronCreator, CronJob, CronJobPatch, CronSchedule } from "../scheduler/types.js";
 import { JobManager } from "../jobs/manager.js";
@@ -31,6 +32,7 @@ export interface SessionSummary {
   sessionId: string;
   sessionNum: number;
   title?: string;
+  autoTitle?: boolean;
   activeEngine: string;
   model?: string;
   effort?: string;
@@ -164,7 +166,7 @@ export class Gateway {
         return bot.runScheduledTask(job, run);
       },
       notify: async (job, text) => {
-        await this.bots.get(job.botId)?.notifyChat(job.chatId, job.channelType, text);
+        await this.bots.get(job.botId)?.notifyChat(job.chatId, job.channelType, text, job.threadId);
       },
     });
 
@@ -281,10 +283,11 @@ export class Gateway {
     this.apiServer = new ApiServer({
       port: this.config.gateway.port,
       steerHook: (engine, event, sessionId, payload) => this.answerSteerHook(engine, event, sessionId, payload),
-      onMessageSent: async (botId, chatId) => {
+      onMessageSent: async (botId, chatId, sessionId) => {
         const bot = this.bots.get(botId);
-        await bot?.repostProgress(chatId);
+        await bot?.repostProgress(chatId, sessionId);
       },
+      richMessages: (botId) => this.bots.get(botId)?.config.richMessages ?? true,
       getBotTelegram: (botId) => this.bots.get(botId)?.telegram,
       getBotChannel: (botId, channelType) => this.bots.get(botId)?.getChannel(channelType),
       resolveSession: (sessionId) => this.resolveApiSession(sessionId),
@@ -319,13 +322,13 @@ export class Gateway {
       deleteWorkspace: (wsPath) => this.deleteWorkspace(wsPath),
       cron: {
         list: (filter) => this.scheduler.list(filter).map((job) => this.toCronJobView(job)),
-        create: (body) => this.createCronJob(body),
-        update: (body) => this.updateCronJob(body),
-        remove: (id) => this.withCronJob(id, (job) => {
+        create: (body, caller) => this.createCronJob(body, caller),
+        update: (body, caller) => this.updateCronJob(body, caller),
+        remove: (id, caller) => this.withCronJob(id, caller, (job) => {
           this.scheduler.remove(job.id);
           return { ok: true };
         }),
-        run: (id) => this.withCronJob(id, (job) => this.scheduler.runNow(job.id)),
+        run: (id, caller) => this.withCronJob(id, caller, (job) => this.scheduler.runNow(job.id)),
         runs: (id, limit) => (this.scheduler.get(id) ? this.scheduler.listRuns(id, limit) : null),
         timezone: () => this.scheduler.timezone(),
       },
@@ -562,7 +565,7 @@ export class Gateway {
       const sm = bot.getSessionManager();
       const chats = sm.getAllChats();
       for (const chat of chats) {
-        const safeChatId = chat.chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
+        const safeChatId = parseConversationId(chat.chatId).chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
         for (const s of chat.sessions) {
           const wsPath = join(this.dataDir, "workspaces", bot.botId, `${safeChatId}_${s.sessionId}`);
           const wsExists = existsSync(wsPath);
@@ -581,6 +584,7 @@ export class Gateway {
             sessionId: s.sessionId,
             sessionNum: s.sessionNum,
             title: s.title,
+            autoTitle: s.autoTitle,
             activeEngine: s.activeEngine,
             model: s.model,
             effort: s.effort,
@@ -650,7 +654,7 @@ export class Gateway {
     const bot = this.bots.get(botId);
     if (!bot) return { ok: false, error: `Bot ${botId} not found` };
     const sm = bot.getSessionManager();
-    if (bot.getTurnSender(chatId)?.sessionId === sessionId) {
+    if (bot.isSessionBusy(sessionId)) {
       return { ok: false, error: "This session is working on a message right now; stop it first" };
     }
     const engine = sm.findSession(sessionId)?.activeEngine;
@@ -660,7 +664,7 @@ export class Gateway {
     if (engine) this.engineManager.release(sessionId, engine);
 
     if (deleteWorkspace) {
-      const safeChatId = chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
+      const safeChatId = parseConversationId(chatId).chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
       const wsPath = join(this.dataDir, "workspaces", botId, `${safeChatId}_${sessionId}`);
       try {
         if (existsSync(wsPath)) {
@@ -865,9 +869,9 @@ export class Gateway {
    * Requests to the cron API made while a chat turn is running come from the CLI acting for that turn's
    * sender, so attribute them to that sender and enforce who may manage tasks in the chat.
    */
-  private resolveCronCaller(botId: string, chatId: string, isGroup: boolean): { createdBy?: CronCreator; error?: string } {
+  private resolveCronCaller(botId: string, chatId: string, isGroup: boolean, callerSessionId?: string): { createdBy?: CronCreator; error?: string } {
     const bot = this.bots.get(botId);
-    const sender = bot?.getTurnSender(chatId);
+    const sender = bot?.getTurnSender(chatId, callerSessionId);
     if (!bot || !sender) return { createdBy: { via: "api" } };
     if (!bot.canManageCron(sender.senderId, chatId, isGroup)) {
       return { error: `${sender.senderName} is not allowed to manage scheduled tasks in this chat` };
@@ -875,15 +879,15 @@ export class Gateway {
     return { createdBy: { senderId: sender.senderId, senderName: sender.senderName, via: "agent" } };
   }
 
-  private withCronJob(id: string, action: (job: CronJob) => CronApiResult): CronApiResult {
+  private withCronJob(id: string, callerSessionId: string | undefined, action: (job: CronJob) => CronApiResult): CronApiResult {
     const job = id ? this.scheduler.get(id) : undefined;
     if (!job) return { ok: false, error: "Task not found", status: 404 };
-    const caller = this.resolveCronCaller(job.botId, job.chatId, job.isGroup);
+    const caller = this.resolveCronCaller(job.botId, job.chatId, job.isGroup, callerSessionId);
     if (caller.error) return { ok: false, error: caller.error, status: 403 };
     return action(job);
   }
 
-  private createCronJob(body: Record<string, unknown>): CronApiResult {
+  private createCronJob(body: Record<string, unknown>, callerSessionId?: string): CronApiResult {
     const botId = optionalString(body.bot_id);
     const chatId = optionalString(body.chat_id);
     if (!botId || !chatId) return { ok: false, error: "Missing bot_id or chat_id" };
@@ -892,15 +896,17 @@ export class Gateway {
     const chat = bot.getChatInfo(chatId);
     if (!chat) return { ok: false, error: `Bot "${bot.name}" has no conversation with chat_id ${chatId}`, status: 404 };
 
-    const caller = this.resolveCronCaller(botId, chatId, chat.isGroup);
+    const caller = this.resolveCronCaller(botId, chatId, chat.isGroup, callerSessionId);
     if (caller.error) return { ok: false, error: caller.error, status: 403 };
 
     const parsed = parseScheduleInput({ cron: body.cron, tz: body.tz, at: body.at }, this.scheduler.timezone());
     if (!parsed.schedule) return { ok: false, error: parsed.error };
 
+    const origin = callerSessionId ? bot.resolveApiSession(callerSessionId) : undefined;
     const res = this.scheduler.create({
       botId,
       chatId,
+      threadId: origin?.chatId === chatId ? origin.threadId : undefined,
       channelType: chat.channelType,
       isGroup: chat.isGroup,
       name: optionalString(body.name),
@@ -915,8 +921,8 @@ export class Gateway {
     return res.job ? { ok: true, job: this.toCronJobView(res.job) } : { ok: false, error: res.error };
   }
 
-  private updateCronJob(body: Record<string, unknown>): CronApiResult {
-    return this.withCronJob(optionalString(body.id) ?? "", (job) => {
+  private updateCronJob(body: Record<string, unknown>, callerSessionId?: string): CronApiResult {
+    return this.withCronJob(optionalString(body.id) ?? "", callerSessionId, (job) => {
       const patch: CronJobPatch = {};
       if (typeof body.name === "string") patch.name = body.name;
       if (typeof body.prompt === "string") patch.prompt = body.prompt;
@@ -969,7 +975,12 @@ export class Gateway {
     if (!bot) return { ok: false, error: `Unknown bot_id: ${botId}`, status: 404 };
     const chat = bot.getChatInfo(chatId);
     if (!chat) return { ok: false, error: `Bot "${bot.name}" has no conversation with chat_id ${chatId}`, status: 404 };
-    const turn = bot.getTurnSender(chatId);
+    // The result goes to the session that asked, so it must be one of this chat
+    const caller = callerSessionId ? bot.resolveApiSession(callerSessionId) : undefined;
+    if (caller && caller.chatId !== chatId) {
+      return { ok: false, status: 403, error: "Background jobs can only be started in the chat this session belongs to" };
+    }
+    const turn = bot.getTurnSender(chatId, callerSessionId);
     if (!turn) {
       return { ok: false, status: 409, error: "Background jobs can only be started while handling a chat message" };
     }
@@ -985,6 +996,7 @@ export class Gateway {
     const res = this.jobManager.create({
       botId,
       chatId,
+      threadId: turn.threadId,
       channelType: chat.channelType,
       isGroup: chat.isGroup,
       title: optionalString(body.title) ?? "",
@@ -1013,7 +1025,7 @@ export class Gateway {
     let by = "dashboard";
     if (callerSessionId) {
       const bot = this.bots.get(job.botId);
-      const turn = bot?.getTurnSender(job.chatId);
+      const turn = bot?.getTurnSender(job.chatId, callerSessionId);
       if (bot && turn && turn.senderId !== job.requester.senderId && !bot.canManageCron(turn.senderId, job.chatId, job.isGroup)) {
         return { ok: false, error: `${turn.senderName} is not allowed to stop job #${job.seq}`, status: 403 };
       }

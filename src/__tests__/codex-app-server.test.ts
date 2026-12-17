@@ -40,8 +40,10 @@ if (!server) {
     if (method === "thread/start") thread = "thread-new";
     if (method === "thread/resume") thread = params.threadId;
     if (method === "turn/start") turn++;
+    if (method === "turn/steer" && params.expectedTurnId !== "turn-" + turn) return out({ id, error: { message: "no such turn" } });
     out({ id, result: method === "thread/start" ? { thread: { id: thread } } : method === "turn/start" ? { turn: { id: "turn-" + turn } } : method === "config/read" ? { config: { model: "configured" } } : {} });
     if (method === "turn/interrupt") return done("interrupted");
+    if (method === "turn/steer") { say("heard " + params.input[0].text); return done("completed"); }
     if (method !== "turn/start") return;
     note("turn/started", {});
     // A first message comes after the instructions
@@ -55,6 +57,8 @@ if (!server) {
     note("item/completed", { threadId: "subagent", item: { type: "agentMessage", id: "s", text: "not for the chat" } });
     note("thread/tokenUsage/updated", { turnId: "an earlier turn", tokenUsage: { last: { outputTokens: 1000 } } });
     note("thread/tokenUsage/updated", { tokenUsage: { last: { outputTokens: 5 } } });
+    note("item/agentMessage/delta", { itemId: "m", delta: "ans" });
+    note("item/agentMessage/delta", { itemId: "m", delta: "wer" });
     say("answer " + turn);
     done("completed");
   });
@@ -109,6 +113,8 @@ describe.skipIf(process.platform === "win32")("Codex app-server", () => {
     expect(await send("one")).toEqual([
       { type: "session_started", sessionId: "thread-new" },
       { type: "tool_started", name: "Bash", detail: "ls" },
+      { type: "preview", text: "ans" },
+      { type: "preview", text: "answer" },
       { type: "text", text: "answer 1" },
       { type: "result", isError: false },
     ]);
@@ -145,6 +151,19 @@ describe.skipIf(process.platform === "win32")("Codex app-server", () => {
     expect((await turn).at(-1)).toEqual({ type: "result", result: "(Interrupted)", isError: false });
     expect((await send("again")).at(-1)).toEqual({ type: "result", isError: false });
     expect(starts()).toHaveLength(2);
+  });
+
+  it("takes a message into the running turn, even while that is still starting, and none between turns", async () => {
+    expect(await adapter.steer("s", "nobody")).toBe(false);
+    const turn = send("hang");
+    expect(await adapter.steer("s", "use python")).toBe(true);
+    expect(last("turn/steer")).toMatchObject({ threadId: "thread-new", expectedTurnId: "turn-1" });
+    expect((await turn).slice(-2)).toEqual([{ type: "text", text: "heard use python" }, { type: "result", isError: false }]);
+    expect(await adapter.steer("s", "too late")).toBe(false);
+    // codex exec cannot take any
+    expect(adapter.supportsSteer).toBe(true);
+    adapter.updateConfig({ codex: { sandbox: "danger-full-access", approvalPolicy: "never", appServer: false } });
+    expect(adapter.supportsSteer).toBe(false);
   });
 
   it("reports a failed turn and a crash with their reason, then works again", async () => {

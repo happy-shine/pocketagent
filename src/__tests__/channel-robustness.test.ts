@@ -38,6 +38,26 @@ describe("Discord text", () => {
   });
 });
 
+describe("Discord status message", () => {
+  it("stays one message when a table in it grows past the limit", async () => {
+    const adapter = new DiscordAdapter("t", log);
+    const edit = vi.fn(async (_p: any) => ({}));
+    const send = vi.fn(async (_p: any) => ({ id: "2" }));
+    (adapter as any).client = {
+      channels: { fetch: async () => ({ isTextBased: () => true, send, messages: { fetch: async () => ({ edit }) } }) },
+    };
+    const table = "| Name | A rather long heading | Another long heading |\n|---|---|---|\n" + "| x | 1 | 2 |\n".repeat(60);
+    await adapter.editMessage("c", "1", table, undefined, undefined, undefined, { transient: true });
+    expect(edit).toHaveBeenCalledTimes(1);
+    expect(send).not.toHaveBeenCalled();
+    await adapter.send({ chatId: "c", text: table, transient: true });
+    expect(send).toHaveBeenCalledTimes(1);
+    // A reply is shown in full
+    await adapter.editMessage("c", "1", table);
+    expect(send.mock.calls.length).toBeGreaterThan(1);
+  });
+});
+
 describe("Telegram HTML", () => {
   it("leaves code in HTML tags alone", () => {
     const out = markdownToTelegramHtml("<b>Config</b>\n<pre># a comment\n- name: web\n  x: a && b</pre>");

@@ -32,6 +32,7 @@ describe("Background jobs HTTP API", () => {
       name: "fake",
       getChatInfo: (chatId: string) => (chatId === "group1" ? { channelType: "discord", isGroup: true } : undefined),
       getTurnSender: () => turn,
+      resolveApiSession: (id: string) => ({ chatId: id === "sess-dm" ? "dm1" : "group1", channelType: "discord" }),
       getSessionWorkspace: () => workspace,
       canManageCron: (senderId: string) => senderId === "owner",
       handleJobFinished,
@@ -58,6 +59,12 @@ describe("Background jobs HTTP API", () => {
       body: JSON.stringify(body),
     });
   const aliceTurn = (): TurnInfo => ({ senderId: "u1", senderName: "Alice", messageId: "77", sessionId: "sess-1", jobsStarted: 0 });
+
+  it("does not let a session of one chat start a job in another", async () => {
+    turn = aliceTurn();
+    const res = await post("", { bot_id: "bot1", chat_id: "group1", title: "x", command: "echo x" }, "sess-dm");
+    expect(res.status).toBe(403);
+  });
 
   it("runs a job for the sender of the chat turn in progress and reports it back", async () => {
     turn = aliceTurn();

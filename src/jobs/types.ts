@@ -18,6 +18,8 @@ export interface BackgroundJob {
   seq: number;
   botId: string;
   chatId: string;
+  // Topic of the chat that started it
+  threadId?: string;
   channelType: string;
   isGroup: boolean;
   title: string;
@@ -48,7 +50,7 @@ export type JobInput = Pick<
   BackgroundJob,
   "botId" | "chatId" | "channelType" | "isGroup" | "title" | "command" | "cwd" | "requester"
 > &
-  Partial<Pick<BackgroundJob, "then" | "originMessageId" | "sessionId" | "timeoutMs">>;
+  Partial<Pick<BackgroundJob, "threadId" | "then" | "originMessageId" | "sessionId" | "timeoutMs">>;
 
 export interface JobSettings {
   enabled: boolean;

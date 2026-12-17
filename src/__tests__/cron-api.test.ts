@@ -26,7 +26,10 @@ describe("Scheduled tasks HTTP API", () => {
       botId: "bot1",
       name: "fake",
       getChatInfo: (chatId: string) => (chatId === "group1" ? { channelType: "telegram", isGroup: true } : undefined),
-      getTurnSender: () => turnSender,
+      getTurnSender: (_chatId: string, sessionId?: string) =>
+        sessionId?.startsWith("stranger") ? { senderId: "stranger", senderName: "Stranger" } : turnSender,
+      resolveApiSession: (id: string) =>
+        ({ chatId: id.endsWith("-dm") ? "dm1" : "group1", threadId: "7", channelType: "telegram" }),
       canManageCron: (senderId: string) => senderId === "owner",
       runScheduledTask,
       notifyChat: vi.fn(),
@@ -45,6 +48,27 @@ describe("Scheduled tasks HTTP API", () => {
 
   const post = (path: string, body: unknown) =>
     fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+
+  it("goes by the session that calls, so a topic's request is checked and its task reports there", async () => {
+    const as = (session: string, path = "", method = "POST", body: unknown = { bot_id: "bot1", chat_id: "group1", cron: "0 8 * * *", prompt: "x" }) =>
+      fetch(`${base}${path}`, {
+        method,
+        headers: { "Content-Type": "application/json", "X-PocketAgent-Session": session },
+        ...(method === "POST" ? { body: JSON.stringify(body) } : {}),
+      });
+    turnSender = { senderId: "owner", senderName: "Owner" };
+    expect((await as("stranger-topic")).status).toBe(403);
+    const { job } = await (await as("owner-topic")).json();
+    const stored = () => (gateway as any).scheduler.get(job.id);
+    expect(stored().threadId).toBe("7");
+    for (const [path, method, body] of [["/update", "POST", { id: job.id, enabled: false }], ["/run", "POST", { id: job.id }], [`?id=${job.id}`, "DELETE", {}]] as const) {
+      expect((await as("stranger-topic", path, method, body)).status).toBe(403);
+    }
+    expect(stored().enabled).toBe(true);
+    // A topic of another chat means nothing here
+    const other = await (await as("owner-dm")).json();
+    expect((gateway as any).scheduler.get(other.job.id).threadId).toBeUndefined();
+  });
 
   it("creates, lists, updates, runs and deletes a task", async () => {
     turnSender = { senderId: "owner", senderName: "Owner" };

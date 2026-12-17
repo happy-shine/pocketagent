@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Session, ChatSessionState, EngineType, SessionHistoryItem } from "./types.js";
 import { SessionStore } from "./store.js";
+import { conversationId, parseConversationId } from "./conversation.js";
 
 const MAX_TURNS_HISTORY = 50;
 
 export interface SessionResolveOptions {
+  // Conversation id, as everywhere in the session manager
   chatId: string;
   channelType: string;
   isGroup?: boolean;
@@ -35,7 +37,8 @@ export class SessionManager {
           const active = state.sessions.find((s) => s.sessionId === state.activeSessionId);
           state.preferredEngine = active?.activeEngine ?? state.sessions[state.sessions.length - 1]?.activeEngine;
         }
-        this.chats.set(chatId, state);
+        // Folder names cannot hold every character of an id
+        this.chats.set(state.chatId || chatId, state);
       }
     }
   }
@@ -67,16 +70,25 @@ export class SessionManager {
   }
 
   private createFirst(opts: SessionResolveOptions): Session {
-    const state = this.chats.get(opts.chatId);
+    const { chatId, threadId } = parseConversationId(opts.chatId);
+    // A new topic starts with the engine and models chosen in the chat it is in
+    const parent = threadId && !this.chats.has(opts.chatId) ? this.chats.get(chatId) : undefined;
+    const state = this.chats.get(opts.chatId) ?? parent;
     const engine = state?.preferredEngine ?? opts.defaultEngine ?? "claude";
     const engineModels: Partial<Record<EngineType, string>> = { ...(state?.preferredModels ?? {}) };
     const engineEfforts: Partial<Record<EngineType, string>> = { ...(state?.preferredEfforts ?? {}) };
-    if (opts.defaultModel) engineModels[engine] = opts.defaultModel;
-    if (opts.defaultEffort) engineEfforts[engine] = opts.defaultEffort;
+    if (parent) {
+      const active = this.getActiveSession(chatId);
+      Object.assign(engineModels, active?.engineModels);
+      Object.assign(engineEfforts, active?.engineEfforts);
+    }
+    if (opts.defaultModel && !(parent && (engine !== opts.defaultEngine || engineModels[engine]))) engineModels[engine] = opts.defaultModel;
+    if (opts.defaultEffort && !(parent && (engine !== opts.defaultEngine || engineEfforts[engine]))) engineEfforts[engine] = opts.defaultEffort;
 
     const session: Session = {
       sessionId: randomUUID(),
-      chatId: opts.chatId,
+      chatId,
+      threadId,
       channelType: opts.channelType,
       activeEngine: engine,
       model: engineModels[engine],
@@ -164,7 +176,7 @@ export class SessionManager {
 
     const session: Session = {
       sessionId: randomUUID(),
-      chatId,
+      ...parseConversationId(chatId),
       channelType: chat.channelType ?? prev?.channelType ?? "telegram",
       activeEngine,
       model,
@@ -265,11 +277,11 @@ export class SessionManager {
       session.activeEngine = engine;
       session.lastActiveAt = Date.now();
 
-      const state = this.chats.get(session.chatId);
+      const state = this.chats.get(conversationId(session));
       session.model = session.engineModels[engine] ?? state?.preferredModels?.[engine];
       session.effort = session.engineEfforts[engine] ?? state?.preferredEfforts?.[engine];
     }
-    const state = this.chats.get(session.chatId);
+    const state = this.chats.get(conversationId(session));
     if (state) {
       state.preferredEngine = engine;
     }
@@ -283,7 +295,7 @@ export class SessionManager {
     session.engineModels[session.activeEngine] = model;
     session.model = model;
     session.lastActiveAt = Date.now();
-    const state = this.chats.get(session.chatId);
+    const state = this.chats.get(conversationId(session));
     if (state) {
       if (!state.preferredModels) state.preferredModels = {};
       state.preferredModels[session.activeEngine] = model;
@@ -298,7 +310,7 @@ export class SessionManager {
     session.engineEfforts[session.activeEngine] = effort;
     session.effort = effort;
     session.lastActiveAt = Date.now();
-    const state = this.chats.get(session.chatId);
+    const state = this.chats.get(conversationId(session));
     if (state) {
       if (!state.preferredEfforts) state.preferredEfforts = {};
       state.preferredEfforts[session.activeEngine] = effort;

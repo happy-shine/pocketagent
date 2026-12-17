@@ -35,6 +35,8 @@ export interface SessionUsage {
 export interface Session {
   sessionId: string;
   chatId: string;
+  // Topic of a Telegram chat the session belongs to
+  threadId?: string;
   channelType: "telegram" | "discord" | string;
   activeEngine: EngineType;
   model?: string;
@@ -52,6 +54,8 @@ export interface Session {
   createdAt: number;
   lastActiveAt: number;
   title?: string;
+  // The title was made up from the conversation, so a better one may replace it
+  autoTitle?: boolean;
   isActive: boolean;
   sessionNum: number;
   isGroup?: boolean;
@@ -79,6 +83,7 @@ export interface Session {
 }
 
 export interface ChatSessionState {
+  // Conversation id: the chat, or "<chat>:<topic>" (see conversation.ts)
   chatId: string;
   activeSessionId: string;
   sessions: Session[];

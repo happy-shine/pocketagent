@@ -11,6 +11,7 @@ import {
   REST,
   Routes,
   SlashCommandBuilder,
+  MessageFlags,
   type Message,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
@@ -28,6 +29,7 @@ import type {
 } from "../types.js";
 import type { MessageStore } from "../../sessions/message-store.js";
 import { downloadPath } from "../../util/file-name.js";
+import { retryNetwork } from "../../util/net-error.js";
 import { prepareDiscordText } from "./formatter.js";
 
 // A suggested answer that looks like a bot menu's "model:opus" is marked as text
@@ -170,6 +172,9 @@ export function extractSnapshotDetails(snapshots?: any): { text: string; attachm
     attachments,
   };
 }
+
+/** How long a message is tried again while the network is down. */
+type Retry = "never" | "short" | "long";
 
 export class DiscordAdapter implements ChannelAdapter {
   readonly type = "discord";
@@ -687,7 +692,7 @@ export class DiscordAdapter implements ChannelAdapter {
     if (!this.client) return { primary: "", ids: [] };
     const ids: string[] = [];
 
-    const chunks = prepareDiscordText(msg.text);
+    const chunks = msg.transient ? prepareDiscordText(msg.text).slice(-1) : prepareDiscordText(msg.text);
     const files = msg.attachments?.map((a) => {
       const fileName = a.caption && /\.[a-z0-9]+$/i.test(a.caption) ? a.caption : basename(a.path);
       return {
@@ -698,7 +703,8 @@ export class DiscordAdapter implements ChannelAdapter {
     }) ?? [];
 
     const components = msg.buttons?.length ? [choiceRow(msg.buttons)] : undefined;
-    const channel = await this.client.channels.fetch(msg.chatId).catch(() => null);
+    const retry = msg.transient ? "never" : msg.important ? "long" : "short";
+    const channel = await this.fetchChannel(msg.chatId, retry);
 
     let lastMsg: Message | undefined;
     for (let i = 0; i < chunks.length; i++) {
@@ -714,14 +720,30 @@ export class DiscordAdapter implements ChannelAdapter {
         payload.files = files;
       }
       if (isLast && components) payload.components = components;
-      lastMsg = await this.post(channel, msg.chatId, payload);
+      // Status messages and all but the first part of a reply arrive without a sound
+      if (msg.silent || msg.transient || !isFirst) payload.flags = MessageFlags.SuppressNotifications;
+      lastMsg = await this.post(channel, msg.chatId, payload, retry);
       if (lastMsg) {
         ids.push(lastMsg.id);
         this.recordOutbound(msg.chatId, lastMsg.id, chunk);
         this.outboundCallback?.(msg.chatId, chunk, lastMsg.id);
       }
     }
+    if (msg.important && ids.length === 0) throw new Error("Discord did not take the message");
     return { primary: lastMsg?.id ?? "", ids };
+  }
+
+  private async fetchChannel(chatId: string, retry: Retry) {
+    const fetch = () => this.client!.channels.fetch(chatId);
+    return (retry === "never" ? fetch() : this.retry(chatId, fetch, retry)).catch(() => null);
+  }
+
+  private retry<T>(chatId: string, run: () => Promise<T>, retry: Retry): Promise<T> {
+    return retryNetwork(run, {
+      persistent: retry === "long",
+      stopped: () => this.stopped,
+      onRetry: (err, waitMs) => this.log.warn({ error: err, chatId, waitMs }, "Network error, will send the message again"),
+    });
   }
 
   async sendWithButtons(chatId: string, text: string, buttons: InlineButton[][]): Promise<string> {
@@ -743,7 +765,7 @@ export class DiscordAdapter implements ChannelAdapter {
       }
     }
 
-    const channel = await this.client.channels.fetch(chatId).catch(() => null);
+    const channel = await this.fetchChannel(chatId, "short");
     const chunks = prepareDiscordText(text);
     let id = "";
     for (let i = 0; i < chunks.length; i++) {
@@ -758,11 +780,16 @@ export class DiscordAdapter implements ChannelAdapter {
   }
 
   /** Posts one message: as the answer to the slash command being handled if it has none yet, otherwise in the channel. */
-  private async post(channel: unknown, chatId: string, payload: any): Promise<Message | undefined> {
+  private async post(
+    channel: unknown,
+    chatId: string,
+    payload: any,
+    retry: Retry = "short",
+  ): Promise<Message | undefined> {
     const slash = this.slash.getStore();
     if (slash && !slash.answered && slash.chatId === chatId) {
       slash.answered = true;
-      const { reply: _reply, ...content } = payload;
+      const { reply: _reply, flags: _flags, ...content } = payload;
       try {
         return (await slash.interaction.editReply(content)) as Message;
       } catch (err) {
@@ -770,19 +797,29 @@ export class DiscordAdapter implements ChannelAdapter {
       }
     }
     if (!(channel as any)?.isTextBased?.()) return undefined;
-    return (channel as any).send(payload).catch((err: any) => {
+    const send = (): Promise<Message> => (channel as any).send(payload);
+    return (retry === "never" ? send() : this.retry(chatId, send, retry)).catch((err: any) => {
       this.log.error({ error: err?.message, chatId }, "Failed to send message to Discord channel");
       return undefined;
     });
   }
 
   /** Rejects if the message could not be edited, so that the caller can send the text as a new one. */
-  async editMessage(chatId: string, messageId: string, text: string, buttons?: string[]): Promise<void> {
+  async editMessage(
+    chatId: string,
+    messageId: string,
+    text: string,
+    buttons?: string[],
+    _parseMode?: "MarkdownV2" | "HTML",
+    _plainFallback?: string,
+    opts?: { transient?: boolean },
+  ): Promise<void> {
     if (!this.client) throw new Error("Discord is not connected");
     const channel = await this.client.channels.fetch(chatId);
     if (!channel || !channel.isTextBased()) throw new Error("Channel not found or not text-based");
     const msg = await (channel as any).messages.fetch(messageId);
-    const chunks = prepareDiscordText(text);
+    // A status message stays one message: a table grows when it becomes a list, and each edit would post the rest anew
+    const chunks = opts?.transient ? prepareDiscordText(text).slice(-1) : prepareDiscordText(text);
     const components = buttons?.length ? [choiceRow(buttons)] : undefined;
     for (let i = 0; i < chunks.length; i++) {
       const payload: any = { content: chunks[i] };

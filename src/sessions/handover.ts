@@ -1,4 +1,10 @@
+import { readHandoverNote } from "./handover-note.js";
 import type { Session, EngineType, SessionHistoryItem } from "./types.js";
+
+// The latest messages are what the next one is about; of older ones the gist will do
+const RECENT_FULL = 3;
+const RECENT_CHARS = 4000;
+const OLDER_CHARS = 800;
 
 /** The session's history without the message being sent: it is recorded before its turn runs, and is in the prompt. */
 function earlierTurns(session: Session, prompt?: string): SessionHistoryItem[] {
@@ -36,14 +42,26 @@ export function buildContextHandoverPrimer(
     lines.push(`This is an existing session continuing with ${targetEngine}.`);
   }
   lines.push(`Workspace: ${workspaceDir}`);
+  const note = readHandoverNote(workspaceDir);
+  if (note) {
+    lines.push(
+      "",
+      `[Handover note, written by the previous conversation on ${new Date(note.at).toISOString().slice(0, 16).replace("T", " ")} UTC. ` +
+        "The messages below may be newer]",
+      note.text,
+      "[End of the note]",
+      "",
+    );
+  }
   lines.push(`Below is the recent conversation history in this session:`);
   lines.push("");
 
-  for (const turn of recentTurns) {
+  for (const [i, turn] of recentTurns.entries()) {
+    const max = i >= recentTurns.length - RECENT_FULL ? RECENT_CHARS : OLDER_CHARS;
     const roleTag = turn.role === "assistant"
       ? `Assistant (${turn.engine ?? "agent"})`
       : turn.role === "system" ? "System" : turn.author ? `User (${turn.author})` : "User";
-    const textSnippet = turn.text.length > 800 ? `${turn.text.slice(0, 800)}... [truncated]` : turn.text;
+    const textSnippet = turn.text.length > max ? `${turn.text.slice(0, max)}... [truncated]` : turn.text;
     lines.push(`--- ${roleTag} ---`);
     lines.push(textSnippet);
     lines.push("");

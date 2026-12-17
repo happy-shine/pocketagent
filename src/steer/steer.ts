@@ -65,7 +65,7 @@ export function decideFollowUp(input: {
   return input.senderId === input.turnSenderId ? "steer" : "queue";
 }
 
-/** Engines whose CLI has hooks that can add a message to a running turn. */
+/** Engines whose CLI has hooks that can add a message to a running turn. Codex takes one directly (EngineAdapter.steer). */
 export const STEER_ENGINES: ReadonlySet<EngineType> = new Set<EngineType>(["claude", "grok", "agy"]);
 
 export const STEER_URL_ENV = "POCKETAGENT_STEER_URL";

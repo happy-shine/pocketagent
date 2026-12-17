@@ -124,6 +124,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--verbose",
+      "--include-partial-messages",
       "--permission-mode", "bypassPermissions",
       // Hooks that relay messages sent during a turn into it
       "--settings", JSON.stringify({ ...claudeStyleHooks("claude"), ...(nativeMemoryOff ? CLAUDE_NATIVE_MEMORY_OFF_SETTINGS : {}) }),
@@ -298,6 +299,7 @@ export class ClaudeEngineAdapter implements EngineAdapter {
     const blocks = new TextBlocks();
     let hasStreamedDeltas = false;
     let hasStreamedTool = false;
+    let preview = "";
 
     try {
       for await (const line of lines) {
@@ -314,11 +316,22 @@ export class ClaudeEngineAdapter implements EngineAdapter {
           yield { type: "session_started", sessionId: event.session_id };
         }
 
-        // Unwrap Claude Code stream_event if present
-        let current = event;
-        if (event.type === "stream_event" && event.event && typeof event.event === "object") {
-          current = event.event as Record<string, unknown>;
+        // Pieces of a message being written. They are only shown: the whole blocks that follow count, as Claude Code
+        // starts a message over when the connection fails.
+        if (event.type === "stream_event") {
+          const part = (event.event ?? {}) as { type?: string; content_block?: { type?: string }; delta?: { type?: string; text?: string } };
+          // Subagents write for the main agent, not for the chat
+          if (event.parent_tool_use_id) continue;
+          if (part.type === "content_block_start") {
+            preview = "";
+            if (part.content_block?.type === "thinking") yield { type: "thinking_started" };
+          } else if (part.type === "content_block_delta" && part.delta?.type === "text_delta" && part.delta.text) {
+            preview += part.delta.text;
+            yield { type: "preview", text: preview };
+          }
+          continue;
         }
+        const current = event;
 
         const currentBlock = (current.content_block as any);
         const currentDelta = (current.delta as any);

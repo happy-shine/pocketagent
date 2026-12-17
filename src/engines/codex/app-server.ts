@@ -23,6 +23,7 @@ export interface CodexNotification {
 }
 
 const STARTUP_TIMEOUT_MS = 60_000;
+const STEER_TIMEOUT_MS = 10_000;
 
 export class CodexAppServer {
   /** The thread this process has loaded */
@@ -110,6 +111,16 @@ export class CodexAppServer {
     if (!this.turnId) return false;
     this.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }).catch(() => {});
     return true;
+  }
+
+  /** Adds a message to the running turn. Rejects when that turn is over. */
+  async steer(text: string): Promise<void> {
+    if (!this.turnId) throw new Error("No turn is running");
+    await this.request(
+      "turn/steer",
+      { threadId: this.threadId, expectedTurnId: this.turnId, input: [{ type: "text", text, text_elements: [] }] },
+      STEER_TIMEOUT_MS,
+    );
   }
 
   stop(): void {

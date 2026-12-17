@@ -206,6 +206,17 @@ Ask the bot in plain words, e.g. *"every weekday at 9am send me a digest of the 
 - **Safety**: in group chats, only paired / allowlisted users can manage tasks. Tasks are paused after 3 consecutive failures. Runs missed while the machine was asleep are caught up at most once (within `catchUpGraceMs`).
 - Tasks are stored in `~/.pocketagent/cron/`. Optional tuning goes in a `scheduler:` block in `config.yaml` (see `config.example.yaml`).
 
+## While the Agent Works
+
+- **Live replies**: you see what the agent is doing and its reply as it is written. Private Telegram chats use Telegram's own drafts, with a stop button; Discord shows the bot typing and updates one progress message about once a second; Telegram groups, which allow fewer updates, do so every few seconds. Set `streamText: false` on a bot to see progress only.
+- **One sound per reply**: progress and interim text arrive silently. The final answer is a new message, so your phone rings when there is something to read.
+- **Bad networks**: a final answer is tried again for about ten minutes when the network or proxy is down, other messages for a few seconds.
+- **Tables and foldable sections (Telegram)**: replies with a table, a collapsible part or more than 4,096 characters are sent as [rich messages](https://core.telegram.org/bots/api#rich-messages). If Telegram refuses one, it goes out as a normal message with aligned columns. Set `richMessages: false` if your Telegram app is too old to show them.
+- **Follow-ups**: a message you send while the agent works joins the running task, with all four engines (Codex needs its app-server, which is the default). `/queue` or `followUp: queue` runs it afterwards instead.
+- **Topics (Telegram)**: each topic is a conversation of its own, with its own sessions, engine and queue, so several tasks run side by side. It works in groups with topics turned on and in private chats with topic mode enabled in @BotFather. Memory and scheduled tasks belong to the whole chat; a task's results go to the topic it was created in. Messages outside topics continue the chat's existing session.
+- **Session titles**: a session is named after its first message, and renamed to what it is about when its memory is reviewed. `/title` sets your own; `autoTitle: false` turns this off.
+- **Handover notes (Antigravity)**: before a conversation that has grown too long is replaced, it writes down open tasks, decisions and preferences for the next one.
+
 ## Agent Messages
 
 Besides its final reply, the agent can post chat messages itself during a turn through the local API (`POST /api/send-message`): a heads-up before a long step, separate answers to separate questions, or a reply to one specific message.

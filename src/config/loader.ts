@@ -206,6 +206,9 @@ export function resolveBots(config: GatewayConfig): ResolvedBotConfig[] {
       followUp: bot.followUp ?? "steer",
       interimText: bot.interimText ?? "message",
       contextFooter: bot.contextFooter ?? true,
+      streamText: bot.streamText ?? true,
+      richMessages: bot.richMessages ?? true,
+      autoTitle: bot.autoTitle ?? true,
     };
   });
 }

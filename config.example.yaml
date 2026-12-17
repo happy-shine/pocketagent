@@ -17,6 +17,9 @@ bots:
     # interimText: message # text the agent writes before a tool call: "message" posts it right away as its
     #                      # own message (default); "final" keeps it for the end, in front of the answer
     # contextFooter: false # drop the small "Context 25.6k / 150k · 17%" line under each reply (Claude and agy)
+    # streamText: false    # do not show replies while they are being written
+    # richMessages: false  # Telegram: send tables and foldable sections as plain text, for readers with old apps
+    # autoTitle: false     # do not name sessions after what they are about
 
   # Optional Discord Bot
   # - name: "my-discord-bot"

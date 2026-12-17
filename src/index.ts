@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { serializeError } from "./util/log-error.js";
 import dns from "node:dns";
 import net from "node:net";
 dns.setDefaultResultOrder("ipv4first");
@@ -115,6 +116,7 @@ async function startForeground(opts: { config?: string }): Promise<void> {
 
   const log = pino({
     level: config.gateway.logLevel,
+    serializers: { err: serializeError, error: serializeError },
     transport:
       config.gateway.logFormat === "pretty"
         ? { target: "pino-pretty", options: { colorize: true } }

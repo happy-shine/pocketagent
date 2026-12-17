@@ -198,6 +198,12 @@ const botSchema = z.object({
   interimText: z.enum(["message", "final"]).optional(),
   // Small line under each reply with the size of the engine's context and how full it is; on by default
   contextFooter: z.boolean().optional(),
+  // Show replies while they are being written
+  streamText: z.boolean().optional(),
+  // Telegram: send replies with tables, foldable parts or great length as rich messages
+  richMessages: z.boolean().optional(),
+  // Name sessions after their first exchange
+  autoTitle: z.boolean().optional(),
 });
 
 export const configSchema = z.preprocess((input) => {

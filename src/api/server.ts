@@ -8,7 +8,8 @@ import type { MessageStore } from "../sessions/message-store.js";
 import type { GatewayConfig } from "../config/types.js";
 import type { EngineManager } from "../engines/manager.js";
 import { SkillRegistry } from "../skills/index.js";
-import { markdownToTelegramHtml, stripHtml } from "../channels/telegram/formatter.js";
+import { parseConversationId } from "../sessions/conversation.js";
+import { formatTelegramReply } from "../channels/telegram/rich.js";
 import { getDashboardHtml } from "./dashboard-html.js";
 import { DEFAULT_SEND_LIMITS, SendLimiter, type SendLimits } from "./send-limiter.js";
 import {
@@ -67,10 +68,11 @@ export interface ApiServerConfig {
   deleteWorkspace?: (workspacePath: string) => boolean;
   cron?: {
     list: (filter: { botId?: string; chatId?: string }) => unknown[];
-    create: (body: Record<string, unknown>) => CronApiResult;
-    update: (body: Record<string, unknown>) => CronApiResult;
-    remove: (id: string) => CronApiResult;
-    run: (id: string) => CronApiResult;
+    // callerSessionId: see jobs
+    create: (body: Record<string, unknown>, callerSessionId?: string) => CronApiResult;
+    update: (body: Record<string, unknown>, callerSessionId?: string) => CronApiResult;
+    remove: (id: string, callerSessionId?: string) => CronApiResult;
+    run: (id: string, callerSessionId?: string) => CronApiResult;
     runs: (id: string, limit?: number) => unknown[] | null;
     timezone: () => string;
   };
@@ -85,13 +87,21 @@ export interface ApiServerConfig {
   };
   // Answers a CLI hook asking whether chat messages are waiting to join the running turn; returns the hook's stdout
   steerHook?: (engine: string, event: string, sessionId: string, payload: Record<string, unknown>) => Record<string, unknown>;
-  onMessageSent?: (botId: string, chatId: string) => Promise<void> | void;
+  /** Whether a bot may send Telegram rich messages. */
+  richMessages?: (botId: string) => boolean;
+  onMessageSent?: (botId: string, chatId: string, sessionId?: string) => Promise<void> | void;
+}
+
+/** Sends to a topic of a chat where the session that asked for it belongs to one. */
+function inThread<T>(channel: ChannelAdapter, chatId: string, threadId: string | undefined, run: () => T): T {
+  return threadId && channel.inThread ? channel.inThread(chatId, threadId, run) : run();
 }
 
 /** Where a session's API calls go, and the turn running in it (whose identity scopes the send limits). */
 export interface ApiSessionBinding {
   botId: string;
   chatId: string;
+  threadId?: string;
   channelType: string;
   turn?: object;
 }
@@ -583,7 +593,7 @@ export class ApiServer {
     const photoExts = ["jpg", "jpeg", "png", "gif", "webp"];
 
     // Telegram shows the caption on the photo/document itself; Discord only displays message content
-    await channel.send({
+    await inThread(channel, chatId, target.session?.threadId, () => channel.send({
       chatId,
       text: channel.type === "telegram" ? "" : caption ?? "",
       attachments: [{
@@ -591,7 +601,7 @@ export class ApiServer {
         path: filePath,
         caption,
       }],
-    });
+    }));
 
     this.log.info({ chatId, filePath }, "Sent file to channel");
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -633,16 +643,15 @@ export class ApiServer {
     if (replyTo) message.replyToMessageId = replyTo;
     // The agent writes Markdown, like its final replies, which Telegram only shows formatted as HTML
     if (session && channel.type === "telegram") {
-      message.text = markdownToTelegramHtml(text);
-      message.parseMode = "HTML";
-      message.plainFallback = stripHtml(message.text);
+      Object.assign(message, formatTelegramReply(text, { rich: this.config.richMessages?.(botId!) ?? false }));
     }
     const deliver = async () => {
-      const ids = channel.sendMessages ? await channel.sendMessages(message) : [await channel.send(message)];
+      const ids = await inThread(channel, chatId, session?.threadId, async () =>
+        channel.sendMessages ? channel.sendMessages(message) : [await channel.send(message)]);
       const filtered = ids.filter(Boolean);
       if (filtered.length > 0 && botId && this.config.onMessageSent) {
         try {
-          await this.config.onMessageSent(botId, chatId);
+          await this.config.onMessageSent(botId, chatId, session?.id);
         } catch {}
       }
       return filtered;
@@ -697,6 +706,9 @@ export class ApiServer {
     const id = url.searchParams.get("id") ?? (typeof body.id === "string" ? body.id : "");
     const route = `${req.method} ${url.pathname}`;
 
+    const header = req.headers["x-pocketagent-session"];
+    const callerSessionId = (Array.isArray(header) ? header[0] : header)?.trim() || undefined;
+
     if (route === "GET /api/cron") {
       const jobs = cron.list({
         botId: url.searchParams.get("bot_id") ?? undefined,
@@ -704,13 +716,13 @@ export class ApiServer {
       });
       send(200, { ok: true, jobs, timezone: cron.timezone() });
     } else if (route === "POST /api/cron") {
-      sendResult(cron.create(body));
+      sendResult(cron.create(body, callerSessionId));
     } else if (route === "POST /api/cron/update" || route === "PUT /api/cron") {
-      sendResult(cron.update({ ...body, id }));
+      sendResult(cron.update({ ...body, id }, callerSessionId));
     } else if (route === "DELETE /api/cron") {
-      sendResult(cron.remove(id));
+      sendResult(cron.remove(id, callerSessionId));
     } else if (route === "POST /api/cron/run") {
-      sendResult(cron.run(id));
+      sendResult(cron.run(id, callerSessionId));
     } else if (route === "GET /api/cron/runs") {
       const limit = Number(url.searchParams.get("limit") ?? "") || undefined;
       const runs = cron.runs(id, limit);
@@ -741,7 +753,8 @@ export class ApiServer {
     }
     const params = await readParams(req, url);
     const botId = params.get("bot_id");
-    const chatId = params.get("chat_id");
+    // The topics of a chat share its memory
+    const chatId = params.get("chat_id") && parseConversationId(params.get("chat_id")!).chatId;
     const channelType = params.get("channel") ?? "telegram";
     if (!botId) {
       send(400, { ok: false, error: "Missing bot_id" });
@@ -945,7 +958,7 @@ export class ApiServer {
   }
 
   private async handleChatHistory(res: ServerResponse, url: URL): Promise<void> {
-    const chatId = url.searchParams.get("chat_id");
+    const chatId = url.searchParams.get("chat_id") && parseConversationId(url.searchParams.get("chat_id")!).chatId;
     const botId = url.searchParams.get("bot_id");
     if (!chatId) {
       res.writeHead(400, { "Content-Type": "application/json" });

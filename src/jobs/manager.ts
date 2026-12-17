@@ -181,6 +181,7 @@ export class JobManager {
       seq,
       botId: input.botId,
       chatId: input.chatId,
+      threadId: input.threadId,
       channelType: input.channelType,
       isGroup: input.isGroup,
       title: title.length > MAX_TITLE_CHARS ? `${title.slice(0, MAX_TITLE_CHARS - 1)}…` : title,

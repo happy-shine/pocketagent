@@ -28,6 +28,8 @@ export interface CronJob {
   name: string;
   botId: string;
   chatId: string;
+  // Topic of the chat the results go to
+  threadId?: string;
   channelType: string;
   isGroup: boolean;
   prompt: string;
@@ -44,7 +46,7 @@ export interface CronJob {
 }
 
 export type CronJobInput = Pick<CronJob, "botId" | "chatId" | "channelType" | "isGroup" | "prompt" | "schedule" | "createdBy"> &
-  Partial<Pick<CronJob, "name" | "engine" | "model" | "effort" | "timeoutMs">>;
+  Partial<Pick<CronJob, "threadId" | "name" | "engine" | "model" | "effort" | "timeoutMs">>;
 
 export type CronJobPatch = Partial<Pick<CronJob, "name" | "prompt" | "schedule" | "engine" | "model" | "effort" | "timeoutMs" | "enabled">>;
 

@@ -136,6 +136,7 @@ export class Scheduler {
       name: normalizeName(input.name, prompt),
       botId: input.botId,
       chatId: input.chatId,
+      threadId: input.threadId,
       channelType: input.channelType,
       isGroup: input.isGroup,
       prompt,

@@ -15,7 +15,10 @@ import type { EngineType, ModelInfo, EffortInfo, PeerBot } from "../engines/type
 import { ProgressTracker } from "../progress/progress.js";
 import { appendText } from "../engines/text-blocks.js";
 import { markdownToTelegramHtml, stripHtml } from "../channels/telegram/formatter.js";
+import { isNetworkError } from "../util/net-error.js";
 import { SessionManager } from "../sessions/manager.js";
+import { conversationId, parseConversationId } from "../sessions/conversation.js";
+import { sessionLabel, titleFromMessage } from "../sessions/title.js";
 import { SessionStore } from "../sessions/store.js";
 import type { MessageStore } from "../sessions/message-store.js";
 import type { Session } from "../sessions/types.js";
@@ -37,7 +40,7 @@ import { buildJobCallbackPrompt, describeJobOutcome, formatDuration, jobDuration
 import { isJobActive, type BackgroundJob, type JobCallbackState } from "../jobs/types.js";
 import { buildGroupContext } from "./group-context.js";
 import { formatContextUsage, sessionContextUsage } from "../sessions/context-usage.js";
-import { decideFollowUp, formatMessageIds, type SteerMailbox } from "../steer/steer.js";
+import { decideFollowUp, formatMessageIds, formatSteerText, type SteerMailbox } from "../steer/steer.js";
 import { listMemoryFiles, loadMemorySnapshot, type MemoryStoreSnapshot } from "../memory/store.js";
 import { MemoryWriter } from "../memory/writer.js";
 import { MemoryAutopilot, type SidePurpose } from "../memory/auto.js";
@@ -65,6 +68,8 @@ export interface TurnInfo {
   senderId: string;
   senderName: string;
   messageId: string;
+  // Topic of the chat it runs in
+  threadId?: string;
   sessionId: string;
   // Engine the turn runs on; /engine may move the session to another one meanwhile
   engine: EngineType;
@@ -74,6 +79,9 @@ export interface TurnInfo {
   messageIds: Set<string>;
   tracker?: ProgressTracker;
 }
+
+// What engines report as the result of a turn that /stop ended
+const INTERRUPTED = "(Interrupted)";
 
 const CRON_STATUS_LABELS: Record<string, string> = {
   ok: "succeeded",
@@ -162,20 +170,20 @@ export class BotInstance {
   private dataDir: string;
   private allowFrom: Set<string>;
   private runtimeGroups: Record<string, { enabled: boolean; allowFrom?: string[] }>;
-  private lastButtonMsg = new Map<string, string>();
+  // Per conversation, i.e. a chat or one of its topics (see sessions/conversation.ts)
   private chatQueues = new Map<string, Promise<void>>();
   private peerBots: PeerBot[] = [];
   private scheduler?: Scheduler;
   private jobManager?: JobManager;
-  // Chats with a turn running right now
+  // Conversations with a turn running right now
   private busyChats = new Set<string>();
-  // Turn currently running per chat, used to attribute API calls the CLI makes during that turn
+  // Turn currently running per conversation, used to attribute API calls the CLI makes during that turn
   private turnSenders = new Map<string, TurnInfo>();
   // Messages relayed into a running turn, which the session's next turn must not get again as chat context
   private steeredIds = new Map<string, Set<string>>();
   // Scheduled runs and side questions running now, in sessions of their own that the session manager does not keep;
   // engine is set for side questions (/btw), which /stop ends along with the chat's turn
-  private sideRuns = new Map<string, { chatId: string; channelType: string; engine?: EngineType }>();
+  private sideRuns = new Map<string, { chatId: string; threadId?: string; channelType: string; engine?: EngineType }>();
   private steerMailbox?: SteerMailbox;
   // Background memory upkeep: recall by alias, review of finished turns, daily consolidation
   private memoryAuto?: MemoryAutopilot;
@@ -216,9 +224,10 @@ export class BotInstance {
         timezone: () => this.scheduler?.timezone() ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
         runSide: (run) => this.runMemorySide(run, opts.memorySettings!()),
         findSession: (sessionId) => this.sessionManager.findSession(sessionId),
+        autoTitle: () => this.config.autoTitle,
         saveCursor: async (session, turnId) => {
           session.memoryCursor = turnId;
-          await this.sessionManager.flush(session.chatId);
+          await this.sessionManager.flush(conversationId(session));
         },
       });
     }
@@ -282,13 +291,21 @@ export class BotInstance {
     return this.pairingManager.listPending();
   }
 
-  getTurnSender(chatId: string): TurnInfo | undefined {
-    return this.turnSenders.get(chatId);
+  /** The turn running in the session that asks, or else in the chat or any of its topics. */
+  getTurnSender(chatId: string, sessionId?: string): TurnInfo | undefined {
+    const turns = [...this.turnSenders.entries()];
+    return turns.find(([, turn]) => sessionId && turn.sessionId === sessionId)?.[1]
+      ?? this.turnSenders.get(chatId)
+      ?? turns.find(([id]) => parseConversationId(id).chatId === chatId)?.[1];
+  }
+
+  isSessionBusy(sessionId: string): boolean {
+    return [...this.turnSenders.values()].some((turn) => turn.sessionId === sessionId);
   }
 
   /** Removes the progress card so the next progress tick posts it below any freshly sent chat message. */
-  async repostProgress(chatId: string): Promise<void> {
-    const turn = this.turnSenders.get(chatId);
+  async repostProgress(chatId: string, sessionId?: string): Promise<void> {
+    const turn = this.getTurnSender(chatId, sessionId);
     if (turn?.tracker) {
       await turn.tracker.repostBelow();
     }
@@ -305,13 +322,13 @@ export class BotInstance {
    * The chat that API calls from a CLI session belong to, and the run going on in it now (an object that
    * stays the same for one turn), or undefined if the session is not this bot's.
    */
-  resolveApiSession(sessionId: string): { chatId: string; channelType: string; turn?: object } | undefined {
+  resolveApiSession(sessionId: string): { chatId: string; threadId?: string; channelType: string; turn?: object } | undefined {
     const side = this.sideRuns.get(sessionId);
-    if (side) return { chatId: side.chatId, channelType: side.channelType, turn: side };
+    if (side) return { chatId: side.chatId, threadId: side.threadId, channelType: side.channelType, turn: side };
     const session = this.sessionManager.findSession(sessionId);
     if (!session) return undefined;
-    const turn = this.turnSenders.get(session.chatId);
-    return { chatId: session.chatId, channelType: session.channelType, turn: turn?.sessionId === sessionId ? turn : undefined };
+    const turn = this.turnSenders.get(conversationId(session));
+    return { chatId: session.chatId, threadId: session.threadId, channelType: session.channelType, turn: turn?.sessionId === sessionId ? turn : undefined };
   }
 
   /** Working directory of a chat session, where background jobs run unless told otherwise. */
@@ -326,7 +343,8 @@ export class BotInstance {
 
   /** Chat details as recorded on its sessions; undefined if the bot has never talked in that chat. */
   getChatInfo(chatId: string): { channelType: string; isGroup: boolean } | undefined {
-    const session = this.sessionManager.getActiveSession(chatId);
+    const session = this.sessionManager.getActiveSession(chatId)
+      ?? this.sessionManager.getAllChats().find((c) => parseConversationId(c.chatId).chatId === chatId)?.sessions[0];
     if (!session) return undefined;
     return { channelType: session.channelType, isGroup: Boolean(session.isGroup) };
   }
@@ -442,6 +460,12 @@ export class BotInstance {
       this.registerCommands(this.telegram);
       this.registerCallbacks(this.telegram, "telegram");
       this.telegram.onMessage((msg) => this.handleMessage(msg, this.telegram!));
+      // The stop button of a reply being written
+      this.telegram.onStopDraft(({ chatId, threadId, senderId }) => {
+        if (!this.checkAccess({ senderId, chatId, isGroup: false }).allowed) return;
+        void this.telegram!.inThread(chatId, threadId, () => this.stopTurn({ chatId, threadId }, this.telegram!))
+          .catch((err) => this.log.error({ error: err }, "Could not stop the turn"));
+      });
       await this.telegram.start();
     }
 
@@ -499,11 +523,18 @@ export class BotInstance {
         await handler(ctx);
       });
 
+    // The conversation whose menu was used
+    const pressedIn = (ctx: any): string => {
+      const message = ctx.callbackQuery?.message;
+      const chatId = String(ctx.chatId ?? message?.chat?.id ?? "");
+      return conversationId({ chatId, threadId: message?.is_topic_message && message.message_thread_id ? String(message.message_thread_id) : undefined });
+    };
+
     // Engine picker callback
     on("engine", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const engine = data.split(":")[1] as EngineType;
-      const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
+      const chatId = pressedIn(ctx);
       if (!engine || !chatId) return;
 
       const session = this.sessionManager.resolve({
@@ -528,7 +559,7 @@ export class BotInstance {
     on("model", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const model = data.slice("model:".length);
-      const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
+      const chatId = pressedIn(ctx);
       if (!model || !chatId) return;
 
       const session = this.sessionManager.resolve({
@@ -569,7 +600,7 @@ export class BotInstance {
     on("effort", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const effort = data.slice("effort:".length);
-      const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
+      const chatId = pressedIn(ctx);
       if (!effort || !chatId) return;
 
       const session = this.sessionManager.resolve({
@@ -595,7 +626,7 @@ export class BotInstance {
     on("sw", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
       const idx = Number(data.split(":")[1]);
-      const chatId = String(ctx.chatId ?? ctx.callbackQuery?.message?.chat?.id ?? "");
+      const chatId = pressedIn(ctx);
       if (isNaN(idx) || !chatId) return;
 
       const target = this.sessionManager.switchTo(chatId, idx);
@@ -603,7 +634,7 @@ export class BotInstance {
         await this.sessionManager.flush(chatId);
         try {
           await ctx.editMessageText(
-            `Switched to Session #${target.sessionNum} [${target.activeEngine.toUpperCase()}] (${target.title || "Untitled"})`,
+            `Switched to Session #${target.sessionNum} [${target.activeEngine.toUpperCase()}] (${sessionLabel(target)})`,
             { reply_markup: { inline_keyboard: [] } },
           );
         } catch {}
@@ -653,7 +684,7 @@ export class BotInstance {
     if (!access.allowed) return;
 
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
@@ -661,7 +692,7 @@ export class BotInstance {
     const input = msg.text.trim().toLowerCase();
     if (["claude", "codex", "agy", "grok"].includes(input)) {
       this.sessionManager.setEngine(session.sessionId, input as EngineType);
-      await this.sessionManager.flush(msg.chatId);
+      await this.sessionManager.flush(conversationId(msg));
       this.triggerBioSync();
       await channel.send({
         chatId: msg.chatId,
@@ -697,7 +728,7 @@ export class BotInstance {
     if (!access.allowed) return;
 
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
@@ -740,7 +771,7 @@ export class BotInstance {
         }
       }
 
-      await this.sessionManager.flush(msg.chatId);
+      await this.sessionManager.flush(conversationId(msg));
       this.triggerBioSync();
       await channel.send({
         chatId: msg.chatId,
@@ -795,7 +826,7 @@ export class BotInstance {
     if (!access.allowed) return;
 
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
@@ -851,7 +882,7 @@ export class BotInstance {
       }
       const targetEffort = matched ? matched.id : input;
       this.sessionManager.setEffort(session.sessionId, targetEffort);
-      await this.sessionManager.flush(msg.chatId);
+      await this.sessionManager.flush(conversationId(msg));
       this.triggerBioSync();
       await channel.send({
         chatId: msg.chatId,
@@ -896,7 +927,7 @@ export class BotInstance {
     if (!access.allowed) return;
 
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
@@ -993,7 +1024,7 @@ export class BotInstance {
 
     // Resolve current session to inspect user's current engine, model, and effort preferences
     const currentSession = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
       defaultModel: this.config.model,
@@ -1003,14 +1034,14 @@ export class BotInstance {
     const targetEngine = explicitEngine ?? currentSession.activeEngine ?? this.config.engine;
 
     const session = this.sessionManager.createNew(
-      msg.chatId,
+      conversationId(msg),
       targetEngine,
       undefined,
       undefined,
       title,
       { channelType: msg.channelType, isGroup: msg.isGroup },
     );
-    await this.sessionManager.flush(msg.chatId);
+    await this.sessionManager.flush(conversationId(msg));
 
     const titleSuffix = session.title ? ` (${session.title})` : "";
     await channel.send({
@@ -1025,29 +1056,29 @@ export class BotInstance {
 
     const targetIdx = Number(msg.text.trim());
     if (!isNaN(targetIdx) && targetIdx > 0) {
-      const switched = this.sessionManager.switchTo(msg.chatId, targetIdx);
+      const switched = this.sessionManager.switchTo(conversationId(msg), targetIdx);
       if (switched) {
-        await this.sessionManager.flush(msg.chatId);
+        await this.sessionManager.flush(conversationId(msg));
         await channel.send({
           chatId: msg.chatId,
-          text: `Switched to Session #${switched.sessionNum} [${switched.activeEngine.toUpperCase()}] (${switched.title || "Untitled"})`,
+          text: `Switched to Session #${switched.sessionNum} [${switched.activeEngine.toUpperCase()}] (${sessionLabel(switched)})`,
         });
         return;
       }
     }
 
-    if (this.sessionManager.list(msg.chatId).length === 0) {
+    if (this.sessionManager.list(conversationId(msg)).length === 0) {
       await channel.send({ chatId: msg.chatId, text: "No sessions found. Send a message to start one." });
       return;
     }
 
-    const all = this.sessionManager.list(msg.chatId);
+    const all = this.sessionManager.list(conversationId(msg));
     const sessions = all.slice(-SESSIONS_SHOWN);
     const current = all.find((s) => s.isActive);
     if (current && !sessions.includes(current)) sessions.unshift(current);
     const lines = sessions.map((s) => {
       const activeMark = s.isActive ? "👉 " : "   ";
-      return `${activeMark}#${s.sessionNum} [${s.activeEngine.toUpperCase()}] ${s.title || "Untitled"}`;
+      return `${activeMark}#${s.sessionNum} [${s.activeEngine.toUpperCase()}] ${sessionLabel(s)}`;
     });
 
     if (sessions.length < all.length) {
@@ -1077,15 +1108,15 @@ export class BotInstance {
     if (!access.allowed) return;
 
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
 
     const title = msg.text.trim();
     if (title) {
-      this.sessionManager.update(session.sessionId, { title: title.slice(0, 80) });
-      await this.sessionManager.flush(msg.chatId);
+      this.sessionManager.update(session.sessionId, { title: title.slice(0, 80), autoTitle: undefined });
+      await this.sessionManager.flush(conversationId(msg));
       await channel.send({
         chatId: msg.chatId,
         text: `Session #${session.sessionNum} title set to: "${title.slice(0, 80)}"`,
@@ -1103,20 +1134,25 @@ export class BotInstance {
   private async handleStop(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
     const access = this.checkAccess(msg);
     if (!access.allowed) return;
+    await this.stopTurn(msg, channel);
+  }
 
+  private async stopTurn(where: { chatId: string; threadId?: string }, channel: ChannelAdapter): Promise<void> {
+    const { chatId } = where;
+    const conversation = conversationId(where);
     // The running turn, which is not in the active session or engine if the user switched either meanwhile
-    const turn = this.turnSenders.get(msg.chatId);
-    const active = this.sessionManager.getActiveSession(msg.chatId);
+    const turn = this.turnSenders.get(conversation);
+    const active = this.sessionManager.getActiveSession(conversation);
     const target = turn ?? (active && { sessionId: active.sessionId, engine: active.activeEngine });
     let sent = target ? this.engineManager.sendControl(target.sessionId, target.engine, { subtype: "interrupt" }) : false;
     for (const [sideId, run] of this.sideRuns) {
-      if (run.chatId !== msg.chatId || !run.engine) continue;
+      if (conversationId(run) !== conversation || !run.engine) continue;
       if (this.engineManager.sendControl(sideId, run.engine, { subtype: "interrupt" })) sent = true;
     }
-    const jobs = this.jobManager?.counts(this.botId, msg.chatId);
+    const jobs = this.jobManager?.counts(this.botId, chatId);
     const hint = jobs && jobs.running + jobs.queued > 0 ? "\nBackground jobs keep running; stop them from /jobs." : "";
     await channel.send({
-      chatId: msg.chatId,
+      chatId,
       text: (sent ? "Task interrupted." : "No active running task to stop.") + hint,
     });
   }
@@ -1132,20 +1168,20 @@ export class BotInstance {
     }
 
     const chatSession = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       defaultEngine: this.config.engine,
     });
     // A session's engine process handles one turn at a time; while a turn runs, answer from a side process
     // that gets the recent conversation as context instead of interleaving with the running turn
-    const busy = this.busyChats.has(msg.chatId) || this.engineManager.isBusy(chatSession.sessionId, chatSession.activeEngine);
+    const busy = this.busyChats.has(conversationId(msg)) || this.engineManager.isBusy(chatSession.sessionId, chatSession.activeEngine);
     const session = busy ? this.forkSession(chatSession, `btw-${randomBytes(4).toString("hex")}`) : chatSession;
     if (session !== chatSession) {
-      this.sideRuns.set(session.sessionId, { chatId: msg.chatId, channelType: msg.channelType, engine: session.activeEngine });
+      this.sideRuns.set(session.sessionId, { chatId: msg.chatId, threadId: msg.threadId, channelType: msg.channelType, engine: session.activeEngine });
     }
 
     const run = async () => {
-      const tracker = new ProgressTracker(channel, msg.chatId, msg.messageId);
+      const tracker = this.track(channel, msg.chatId, msg.messageId);
       tracker.start();
       try {
         const response = await this.collectResponse(session, `[Quick Side Question - Do not modify workspace files]\n${question}`, tracker);
@@ -1165,7 +1201,7 @@ export class BotInstance {
       }
     };
     // In the chat's own session the question is a turn like any other: messages sent meanwhile wait for it
-    if (session === chatSession) await this.enqueueTurn(msg.chatId, run);
+    if (session === chatSession) await this.enqueueTurn(conversationId(msg), run);
     else await run();
   }
 
@@ -1177,6 +1213,7 @@ export class BotInstance {
     return {
       sessionId,
       chatId: parent.chatId,
+      threadId: parent.threadId,
       channelType: parent.channelType,
       activeEngine: engine,
       model,
@@ -1265,6 +1302,7 @@ export class BotInstance {
     const res = this.scheduler!.create({
       botId: this.botId,
       chatId: msg.chatId,
+      threadId: msg.threadId,
       channelType: msg.channelType,
       isGroup: msg.isGroup,
       prompt,
@@ -1355,7 +1393,12 @@ export class BotInstance {
 
   /** Executes one run of a scheduled task in its own session and posts the result to the task's chat. */
   async runScheduledTask(job: CronJob, run: CronRunContext): Promise<CronExecutionResult> {
-    const channel = job.channelType === "discord" ? this.discord : this.telegram;
+    const channel: ChannelAdapter | undefined = job.channelType === "discord" ? this.discord : this.telegram;
+    const execute = () => this.executeScheduledTask(job, run, channel);
+    return channel?.inThread ? channel.inThread(job.chatId, job.threadId, execute) : execute();
+  }
+
+  private async executeScheduledTask(job: CronJob, run: CronRunContext, channel?: ChannelAdapter): Promise<CronExecutionResult> {
     if (!channel) {
       const reason = `Bot "${this.name}" has no ${job.channelType} connection`;
       return { status: "error", error: reason, pauseReason: reason };
@@ -1367,7 +1410,7 @@ export class BotInstance {
 
     const session = this.buildCronSession(job);
     const prompt = buildCronPrompt(job, run, this.scheduler?.timezone() ?? "UTC");
-    const sideRun = { chatId: job.chatId, channelType: job.channelType };
+    const sideRun = { chatId: job.chatId, threadId: job.threadId, channelType: job.channelType };
     this.sideRuns.set(session.sessionId, sideRun);
 
     let timedOut = false;
@@ -1392,7 +1435,7 @@ export class BotInstance {
     // A heading one level above the report's ### sections, so consecutive task messages are easy to tell apart
     // on Discord, which groups messages from the same bot; Telegram renders it as a bold line.
     const header = `## ${job.name}`;
-    const deliver = (text: string) => new ProgressTracker(channel, job.chatId).finish(`${header}\n\n${text}`);
+    const deliver = (text: string) => this.track(channel, job.chatId).finish(`${header}\n\n${text}`);
     // Only the final answer is posted; narration between tool calls ("Running the query...") is dropped
     const output = extractButtons(response.finalText.trim() ? response.finalText : response.text).text.trim();
 
@@ -1423,9 +1466,10 @@ export class BotInstance {
     return { status: "ok", output };
   }
 
-  async notifyChat(chatId: string, channelType: string, text: string): Promise<void> {
-    const channel = channelType === "discord" ? this.discord : this.telegram;
-    await channel?.send({ chatId, text });
+  async notifyChat(chatId: string, channelType: string, text: string, threadId?: string): Promise<void> {
+    const channel: ChannelAdapter | undefined = channelType === "discord" ? this.discord : this.telegram;
+    const send = () => channel?.send({ chatId, text });
+    await (channel?.inThread ? channel.inThread(chatId, threadId, send) : send());
   }
 
   private async handleJobs(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
@@ -1549,13 +1593,14 @@ export class BotInstance {
   async handleJobFinished(job: BackgroundJob): Promise<JobCallbackState> {
     // Whoever stopped it already saw the confirmation
     if (job.status === "cancelled") return "skipped";
-    const channel = job.channelType === "discord" ? this.discord : this.telegram;
+    const channel: ChannelAdapter | undefined = job.channelType === "discord" ? this.discord : this.telegram;
     if (!channel) return "failed";
 
     let state: JobCallbackState = "done";
-    await this.enqueueTurn(job.chatId, async () => {
+    const run = () => this.runJobCallback(job, channel);
+    await this.enqueueTurn(conversationId(job), async () => {
       try {
-        await this.runJobCallback(job, channel);
+        await (channel.inThread ? channel.inThread(job.chatId, job.threadId, run) : run());
       } catch (err) {
         state = "failed";
         this.log.error({ error: err, jobId: job.id }, "Background job follow-up failed");
@@ -1570,7 +1615,7 @@ export class BotInstance {
     const session =
       (job.sessionId ? this.sessionManager.findSession(job.sessionId) : undefined) ??
       this.sessionManager.resolve({
-        chatId: job.chatId,
+        chatId: conversationId(job),
         channelType: job.channelType,
         isGroup: job.isGroup,
         defaultEngine: this.config.engine,
@@ -1583,11 +1628,12 @@ export class BotInstance {
 
     const engine = session.activeEngine;
     // The follow-up acts for the requester, e.g. if it starts the next job of a pipeline
-    const tracker = new ProgressTracker(channel, job.chatId, job.originMessageId);
-    this.turnSenders.set(job.chatId, {
+    const tracker = this.track(channel, job.chatId, job.originMessageId);
+    this.turnSenders.set(conversationId(job), {
       senderId: job.requester.senderId ?? "",
       senderName: job.requester.senderName ?? "",
       messageId: job.originMessageId ?? "",
+      threadId: job.threadId,
       sessionId: session.sessionId,
       engine,
       jobsStarted: 0,
@@ -1602,7 +1648,7 @@ export class BotInstance {
       const fullText = extractButtons(response.text).text;
       this.sessionManager.addTurn(session.sessionId, { role: "assistant", text: fullText || fallback, engine });
       session.lastEngine = engine;
-      await this.sessionManager.flush(job.chatId);
+      await this.sessionManager.flush(conversationId(session));
       if (isSilentTurn(response)) {
         await tracker.discard();
         return;
@@ -1610,7 +1656,7 @@ export class BotInstance {
       // As in chat turns, text before tool calls was already posted
       const { text, buttons } = extractButtons(interim ? response.finalText : response.text);
       if (!text.trim() && tracker.hasInterim()) {
-        await tracker.discard();
+        await tracker.finishWithInterim();
         return;
       }
       const reply = text || fallback;
@@ -1621,9 +1667,13 @@ export class BotInstance {
       await tracker.discard();
       throw err;
     } finally {
-      this.turnSenders.delete(job.chatId);
+      this.turnSenders.delete(conversationId(job));
       this.releaseSteered(session.sessionId);
     }
+  }
+
+  private track(channel: ChannelAdapter, chatId: string, replyTo?: string): ProgressTracker {
+    return new ProgressTracker(channel, chatId, replyTo, { stream: this.config.streamText, rich: this.config.richMessages });
   }
 
   /**
@@ -1683,6 +1733,7 @@ export class BotInstance {
     return {
       sessionId: cronSessionId(job.id),
       chatId: job.chatId,
+      threadId: job.threadId,
       channelType: job.channelType,
       activeEngine: engine,
       model,
@@ -1716,6 +1767,8 @@ export class BotInstance {
     let errorMessage: string | undefined;
     // Text after a tool call is a new block even if the engine did not say so
     let afterTool = false;
+    // Text the reader has seen being written, which an interrupted engine never reports as finished
+    let preview = "";
     for await (const event of this.engineManager.sendMessage(
       session,
       promptText,
@@ -1730,17 +1783,27 @@ export class BotInstance {
         if (opts.interim && tracker) {
           const interim = interimBody(finalText);
           if (interim) tracker.postInterim(interim);
+          tracker.clearLive();
         }
         tracker?.toolStart(event.name, event.detail);
         finalText = "";
+        preview = "";
         afterTool = true;
+      } else if (event.type === "preview") {
+        preview = event.text;
+        tracker?.previewText(event.text);
       } else if (event.type === "text") {
+        preview = "";
         const newBlock = Boolean(event.newBlock) || afterTool;
         afterTool = false;
         tracker?.appendText(event.text, newBlock);
         text = appendText(text, event.text, newBlock);
         finalText = appendText(finalText, event.text, newBlock);
       } else if (event.type === "result") {
+        if (event.result === INTERRUPTED && preview.trim()) {
+          text = appendText(text, preview, true);
+          finalText = appendText(finalText, preview, true);
+        }
         const hadPriorText = Boolean(text);
         if (event.result && !text) {
           text = event.result;
@@ -1774,6 +1837,7 @@ export class BotInstance {
       `• \`/status\` — View current session, engine, model & status`,
       `• \`/new\` — Start a fresh session`,
       `• \`/sessions [num]\` — List and switch sessions`,
+      `• \`/title [name]\` — Rename the session (it names itself otherwise)`,
       `• \`/btw <question>\` — Ask side question in parallel`,
       `• \`/queue <message>\` — Run a message after the current task instead of adding it to the task`,
       `• \`/stop\` — Interrupt current task`,
@@ -1782,7 +1846,7 @@ export class BotInstance {
       `• \`/memory\` — What the agent remembers across sessions and engines`,
       `• \`/help\` — Show this help message`,
       ``,
-      `_Tip: Simply send any message, photo, or file to start coding!_`,
+      `_Tip: Simply send any message, photo, or file to start coding! On Telegram, every topic is a session of its own, and they work in parallel._`,
     ].join("\n");
 
     await channel.send({ chatId: msg.chatId, text: helpText });
@@ -1828,10 +1892,10 @@ export class BotInstance {
     }
 
     if (!opts.queue && (await this.trySteer(msg, channel))) return;
-    if (this.busyChats.has(msg.chatId)) {
+    if (this.busyChats.has(conversationId(msg))) {
       void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_QUEUED);
     }
-    await this.enqueueTurn(msg.chatId, () => this.processTurn(msg, channel));
+    await this.enqueueTurn(conversationId(msg), () => this.processTurn(msg, channel));
   }
 
   /**
@@ -1840,8 +1904,8 @@ export class BotInstance {
    */
   private async trySteer(msg: InboundMessage, channel: ChannelAdapter): Promise<boolean> {
     if (!this.steerMailbox || this.config.followUp === "queue") return false;
-    const turn = this.turnSenders.get(msg.chatId);
-    if (!turn || !this.busyChats.has(msg.chatId)) return false;
+    const turn = this.turnSenders.get(conversationId(msg));
+    if (!turn || !this.busyChats.has(conversationId(msg))) return false;
     const session = this.sessionManager.findSession(turn.sessionId);
     if (!session || !this.engineManager.supportsSteer(turn.engine)) return false;
 
@@ -1863,29 +1927,38 @@ export class BotInstance {
       : msg;
     const text = await this.formatMessage(relayed);
     // The turn may have ended while attachments downloaded; then the message gets a turn of its own
-    if (this.turnSenders.get(msg.chatId) !== turn || !this.engineManager.isBusy(turn.sessionId, turn.engine)) {
+    if (this.turnSenders.get(conversationId(msg)) !== turn || !this.engineManager.isBusy(turn.sessionId, turn.engine)) {
       return false;
     }
 
     turn.messageIds.add(msg.messageId);
     void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_STEER_PENDING);
+    const onDelivered = () => {
+      this.sessionManager.addTurn(turn.sessionId, { role: "user", text: historyTextOf(relayed), author: msg.senderName });
+      let steered = this.steeredIds.get(turn.sessionId);
+      if (!steered) this.steeredIds.set(turn.sessionId, (steered = new Set()));
+      steered.add(msg.messageId);
+      void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_STEER_DELIVERED);
+    };
+    const direct = this.engineManager.steer(turn.sessionId, turn.engine, formatSteerText([{ text, messageId: msg.messageId, senderId: msg.senderId }]));
+    if (direct) {
+      const taken = await direct;
+      if (taken) onDelivered();
+      else turn.messageIds.delete(msg.messageId);
+      this.log.info({ chatId: msg.chatId, sessionId: turn.sessionId, messageId: msg.messageId, taken }, "Message sent into the running turn");
+      return taken;
+    }
     this.steerMailbox.push({
       sessionId: turn.sessionId,
       messageId: msg.messageId,
       senderId: msg.senderId,
       senderName: msg.senderName,
       text,
-      onDelivered: () => {
-        this.sessionManager.addTurn(turn.sessionId, { role: "user", text: historyTextOf(relayed), author: msg.senderName });
-        let steered = this.steeredIds.get(turn.sessionId);
-        if (!steered) this.steeredIds.set(turn.sessionId, (steered = new Set()));
-        steered.add(msg.messageId);
-        void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_STEER_DELIVERED);
-      },
+      onDelivered,
       // Called from another message's turn; bound so that the reply still goes to this one's forum topic
       onUndelivered: AsyncResource.bind(() => {
         void channel.setReaction?.(msg.chatId, msg.messageId, REACTION_QUEUED);
-        void this.enqueueTurn(msg.chatId, () => this.processTurn(msg, channel));
+        void this.enqueueTurn(conversationId(msg), () => this.processTurn(msg, channel));
       }),
     });
     this.log.info({ chatId: msg.chatId, sessionId: turn.sessionId, messageId: msg.messageId }, "Message will join the running turn");
@@ -1935,25 +2008,25 @@ export class BotInstance {
   }
 
   /** Runs turns of a chat one at a time: its session has a single engine process. */
-  private enqueueTurn(chatId: string, run: () => Promise<void>): Promise<void> {
-    const prevQueue = this.chatQueues.get(chatId) ?? Promise.resolve();
+  private enqueueTurn(conversation: string, run: () => Promise<void>): Promise<void> {
+    const prevQueue = this.chatQueues.get(conversation) ?? Promise.resolve();
     const nextQueue = prevQueue.then(async () => {
-      this.busyChats.add(chatId);
+      this.busyChats.add(conversation);
       try {
         await run();
       } finally {
-        this.busyChats.delete(chatId);
+        this.busyChats.delete(conversation);
       }
     }).catch((err) => {
       this.log.error({ error: err }, "Chat queue error");
     });
-    this.chatQueues.set(chatId, nextQueue);
+    this.chatQueues.set(conversation, nextQueue);
     return nextQueue;
   }
 
   private async processTurn(msg: InboundMessage, channel: ChannelAdapter): Promise<void> {
     const session = this.sessionManager.resolve({
-      chatId: msg.chatId,
+      chatId: conversationId(msg),
       channelType: msg.channelType,
       isGroup: msg.isGroup,
       defaultEngine: this.config.engine,
@@ -2004,12 +2077,22 @@ export class BotInstance {
       author: msg.senderName,
     });
 
-    const tracker = new ProgressTracker(channel, msg.chatId, msg.messageId);
+    if (!session.title && this.config.autoTitle) {
+      const title = titleFromMessage(msg.text);
+      if (title) Object.assign(session, { title, autoTitle: true });
+    }
+    if (session.title && msg.threadId && this.config.autoTitle) {
+      channel.nameThread?.(msg.chatId, msg.threadId, session.title)
+        .catch((err) => this.log.debug({ error: err }, "Could not name the topic"));
+    }
+
+    const tracker = this.track(channel, msg.chatId, msg.messageId);
     const engine = session.activeEngine;
-    this.turnSenders.set(msg.chatId, {
+    this.turnSenders.set(conversationId(msg), {
       senderId: msg.senderId,
       senderName: msg.senderName,
       messageId: msg.messageId,
+      threadId: msg.threadId,
       sessionId: session.sessionId,
       engine,
       jobsStarted: 0,
@@ -2018,6 +2101,7 @@ export class BotInstance {
     });
     tracker.start();
 
+    let answered = false;
     try {
       const interim = this.config.interimText !== "final";
       const response = await this.collectResponse(session, promptText, tracker, { interim });
@@ -2038,7 +2122,7 @@ export class BotInstance {
 
       // The engine that ran the turn: if the user picked another one meanwhile, that one still needs the handover
       session.lastEngine = engine;
-      await this.sessionManager.flush(msg.chatId);
+      await this.sessionManager.flush(conversationId(msg));
       this.memoryAuto?.noteTurn(session);
       // The agent may have said everything through the send-message API and ends the turn without a reply
       if (isSilentTurn(response)) {
@@ -2048,19 +2132,28 @@ export class BotInstance {
       // Text written before tool calls was posted as it came; the reply is what followed the last one
       const { text: reply, buttons } = extractButtons(interim ? response.finalText : response.text);
       if (!reply.trim() && tracker.hasInterim()) {
-        await tracker.discard();
+        await tracker.finishWithInterim();
         return;
       }
+      answered = true;
       await tracker.finish(reply || "(Task completed)", buttons, { footer: this.contextFooter(session) });
     } catch (err) {
       await tracker.discard();
-      this.log.error({ error: err }, "Error processing turn");
+      this.log.error(
+        { error: err, engine, sessionId: session.sessionId, chatId: msg.chatId },
+        answered ? "Could not deliver a reply" : "Error processing turn",
+      );
+      // With the network still down this cannot be sent either
+      if (answered && isNetworkError(err)) return;
+      const reason = err instanceof Error ? err.message : String(err);
       await channel.send({
         chatId: msg.chatId,
-        text: `Error processing turn: ${err instanceof Error ? err.message : String(err)}`,
+        text: answered
+          ? `The reply is ready but could not be sent: ${reason}\nAsk me to send it again, for example in parts.`
+          : `Error processing turn: ${reason}`,
       });
     } finally {
-      this.turnSenders.delete(msg.chatId);
+      this.turnSenders.delete(conversationId(msg));
       this.releaseSteered(session.sessionId);
     }
   }

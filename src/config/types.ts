@@ -25,4 +25,7 @@ export interface ResolvedBotConfig {
   followUp: "steer" | "queue";
   interimText: "message" | "final";
   contextFooter: boolean;
+  streamText: boolean;
+  richMessages: boolean;
+  autoTitle: boolean;
 }

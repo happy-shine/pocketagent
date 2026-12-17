@@ -27,6 +27,16 @@ rl.on("line", (line) => {
     out({ event: "step_update", step_update: { step_index: 1, step_type: "tool", state: "ACTIVE", tool_name: "run_command" } });
     return;
   }
+  if (msg.message.content.includes("handover note") && process.env.FAKE_AGY_NOTE) {
+    if (process.env.FAKE_AGY_NOTE === "hang") return;
+    if (process.env.FAKE_AGY_NOTE === "tool") {
+      out({ event: "step_update", step_update: { step_index: 1, step_type: "tool", state: "ACTIVE", tool_name: "run_command" } });
+      return;
+    }
+    out({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", text_delta: process.env.FAKE_AGY_NOTE } });
+    out({ event: "result", result: { status: "SUCCESS", response: process.env.FAKE_AGY_NOTE } });
+    return;
+  }
   const file = process.env.FAKE_AGY_CONTEXT_FILE;
   const context = Number(file && existsSync(file) ? readFileSync(file, "utf8") : "1000");
   out({ event: "step_update", step_update: { step_index: 1, step_type: "agent_response", state: "ACTIVE" } });
@@ -194,6 +204,49 @@ describe("Antigravity adapter", () => {
     expect(last.prompt.endsWith("after")).toBe(true);
     expect(session.usage?.compactions).toBe(1);
     expect(session.usage?.lastCompactionPreTokens).toBe(AGY_ROTATE_CONTEXT_TOKENS + 1);
+  });
+
+  it("hands the old conversation's own note to the new one, and does without if it starts to act instead", async () => {
+    const note = "Open task: the export script in /srv/export.py still fails on empty rows; Alice wants CSV, not JSON.";
+    for (const answer of [note, "tool"]) {
+      rmSync(join(testDir, "workspaces"), { recursive: true, force: true });
+      process.env.FAKE_AGY_NOTE = answer;
+      try {
+        const adapter = makeAdapter();
+        const session = makeSession();
+        setContext(AGY_ROTATE_CONTEXT_TOKENS + 1);
+        await collect(adapter.sendMessage(session, "big task", "bot-1"));
+        session.turns.push({ id: "t2", ts: Date.now(), role: "assistant", engine: "agy", text: "did the big task" });
+        setContext(1000);
+        // Sent at once: it waits until the note is written
+        await collect(adapter.sendMessage(session, "after", "bot-1"));
+        await adapter.shutdown();
+        const last = calls().at(-1);
+        expect(last.prompt).toContain("did the big task");
+        expect(last.prompt.includes(note)).toBe(answer === note);
+      } finally {
+        delete process.env.FAKE_AGY_NOTE;
+      }
+    }
+  });
+
+  it("stops a message that waits for the handover note", async () => {
+    process.env.FAKE_AGY_NOTE = "hang";
+    try {
+      const adapter = makeAdapter();
+      const session = makeSession();
+      setContext(AGY_ROTATE_CONTEXT_TOKENS + 1);
+      await collect(adapter.sendMessage(session, "big task", "bot-1"));
+      const before = calls().length;
+      const waiting = collect(adapter.sendMessage(session, "after", "bot-1"));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(adapter.sendControl(session.sessionId, { subtype: "interrupt" })).toBe(true);
+      expect(await waiting).toEqual([{ type: "result", result: "(Interrupted)", isError: false }]);
+      expect(calls().slice(before).some((c: any) => c.prompt?.includes("after"))).toBe(false);
+      await adapter.shutdown();
+    } finally {
+      delete process.env.FAKE_AGY_NOTE;
+    }
   });
 
   it("starts a new conversation at the configured context limit, and never with a limit of 0", async () => {

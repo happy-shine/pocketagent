@@ -28,6 +28,7 @@ describe("agent-driven chat turns", () => {
       sendMessage: vi.fn((_session: unknown, prompt: string) => events(prompt)),
       release: vi.fn(),
       supportsSteer: () => true,
+      steer: () => undefined,
       isBusy: () => true,
     };
     const bot = new BotInstance({

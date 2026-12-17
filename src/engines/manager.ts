@@ -194,6 +194,11 @@ export class EngineManager {
     return Boolean(this.adapters.get(activeEngine)?.supportsSteer);
   }
 
+  /** Hands a message to the running turn; undefined for engines whose hooks fetch it from the steer mailbox. */
+  steer(sessionId: string, activeEngine: EngineType, text: string): Promise<boolean> | undefined {
+    return this.adapters.get(activeEngine)?.steer?.(sessionId, text);
+  }
+
   getWorkspaceDir(sessionId: string, activeEngine: EngineType): string | undefined {
     const adapter = this.adapters.get(activeEngine);
     return adapter?.getWorkspaceDir(sessionId);

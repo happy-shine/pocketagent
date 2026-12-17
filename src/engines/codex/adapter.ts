@@ -53,6 +53,9 @@ interface CodexTurn {
   effort?: string;
 }
 
+// How long a message waits for a turn that is still starting before it gets a turn of its own
+const STEER_WAIT_MS = 30_000;
+
 export class CodexEngineAdapter implements EngineAdapter {
   readonly type = "codex" as const;
 
@@ -65,6 +68,11 @@ export class CodexEngineAdapter implements EngineAdapter {
   private rollouts = new Map<string, string>();
   private config: EngineRuntimeConfig;
   private log: Logger;
+
+  /** Only the app-server takes messages during a turn, `codex exec` does not. */
+  get supportsSteer(): boolean {
+    return Boolean(this.config.codex?.appServer) && !this.execOnly.has(this.config.binary);
+  }
 
   constructor(config: EngineRuntimeConfig, log: Logger) {
     this.config = config;
@@ -86,6 +94,7 @@ export class CodexEngineAdapter implements EngineAdapter {
       isGroup: Boolean(session.isGroup),
       identity,
       backgroundJobs: this.config.backgroundJobs,
+      steer: this.supportsSteer,
     };
     const systemParts = buildSystemPromptParts({ ...prompt, memory });
     if (systemParts.length > 0) {
@@ -312,6 +321,7 @@ export class CodexEngineAdapter implements EngineAdapter {
     }
 
     const blocks = new TextBlocks();
+    let preview = { item: "", text: "" };
     let lastError: string | undefined;
     let completed: Record<string, unknown> | undefined;
     let outputTokens = 0;
@@ -325,6 +335,8 @@ export class CodexEngineAdapter implements EngineAdapter {
             completed = note.params.turn as Record<string, unknown>;
           } else if (note.method === "error") {
             const message = turnErrorMessage(note.params.error);
+            // A message cut off by it is written anew
+            preview.text = "";
             if (note.params.willRetry) this.log.info({ sessionId: session.sessionId, message }, "Codex reconnecting");
             else lastError = message;
           } else if (note.method === "warning") {
@@ -333,6 +345,13 @@ export class CodexEngineAdapter implements EngineAdapter {
             // After a resume the usage of the turn before is reported once more
             const last = (note.params.tokenUsage as { last?: Record<string, unknown> } | undefined)?.last;
             outputTokens += Number(last?.outputTokens) || 0;
+          }
+          if (note.method === "item/agentMessage/delta") {
+            const item = String(note.params.itemId);
+            if (item !== preview.item) preview = { item, text: "" };
+            preview.text += String(note.params.delta ?? "");
+            yield { type: "preview", text: preview.text };
+            continue;
           }
           const event = toExecEvent(note);
           for (const ev of event ? mapCodexEvent(event) : []) {
@@ -491,6 +510,26 @@ export class CodexEngineAdapter implements EngineAdapter {
     session.usage = session.usage ?? {};
     session.usage.contextTokens = size.tokens;
     session.usage.contextEngine = "codex";
+  }
+
+  async steer(sessionId: string, text: string): Promise<boolean> {
+    // A message right after the first one finds the turn still starting
+    const deadline = Date.now() + STEER_WAIT_MS;
+    while (Date.now() < deadline) {
+      const ep = this.processes.get(sessionId);
+      if (!ep?.busy || this.interrupted.has(sessionId) || !this.supportsSteer) return false;
+      if (ep.server?.turnId) {
+        try {
+          await ep.server.steer(text);
+          return true;
+        } catch (err) {
+          this.log.info({ sessionId, error: err }, "Codex did not take a message during its turn");
+          return false;
+        }
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
   }
 
   sendControl(sessionId: string, request: Record<string, unknown>): boolean {

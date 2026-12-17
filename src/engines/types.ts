@@ -77,6 +77,8 @@ export type EngineEvent =
   | { type: "tool_started"; name: string; detail?: string }
   // newBlock: this text starts a block separate from the turn's earlier text (absent for pieces of the same block)
   | { type: "text"; text: string; newBlock?: boolean }
+  // The text block being written, whole so far; the block follows as a text event once it is complete
+  | { type: "preview"; text: string }
   | { type: "result"; result?: string; isError?: boolean }
   | { type: "error"; message: string };
 
@@ -101,8 +103,10 @@ export interface EngineProcess {
 
 export interface EngineAdapter {
   readonly type: EngineType;
-  /** Messages sent during a turn can join it through the CLI's hooks (see steer/steer.ts). */
+  /** Messages sent during a turn can join it: through the CLI's hooks (see steer/steer.ts) or steer(). */
   readonly supportsSteer?: boolean;
+  /** Adds a message to the running turn, for a CLI that takes one at any time; false if the turn did not take it. */
+  steer?(sessionId: string, text: string): Promise<boolean>;
   getCapabilities(forceRefresh?: boolean): Promise<EngineCapabilities>;
   acquire(session: Session, botId: string, botExtraArgs?: string[], identity?: BotIdentity): EngineProcess;
   sendMessage(

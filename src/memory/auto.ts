@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Logger } from "pino";
 import type { MemoryConfig } from "../config/schema.js";
 import type { Session, SessionHistoryItem } from "../sessions/types.js";
+import { cleanTitle } from "../sessions/title.js";
 import { isMemoryFileName, redactSecrets, type MemoryScope } from "./store.js";
 import { MemoryError, MemoryWriter, parseMemoryMeta, type ScopeRef } from "./writer.js";
 
@@ -79,6 +80,16 @@ export function parseMemoryOps(output: string): MemoryOp[] | null {
     return [...ops.filter((op) => op.action === "write"), ...ops.filter((op) => op.action === "delete")].slice(0, MAX_OPS);
   }
   return null;
+}
+
+/** The title for the conversation that a review's reply holds, if any. */
+export function parseTitle(output: string): string | undefined {
+  const match = /"title"\s*:\s*("(?:[^"\\\n]|\\.)*")/.exec(output);
+  try {
+    return match ? cleanTitle(JSON.parse(match[1])) : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** What a side session was shown, as file -> last change; files it got only the index line of are left out. */
@@ -290,6 +301,8 @@ export function buildReviewPrompt(input: {
   tz: string;
   transcript: string;
   seen?: SeenMemories;
+  // Also name the conversation; its present title, or "" if it has none
+  title?: string;
 }): string {
   const { store, ref } = input;
   const tombstones = store
@@ -323,7 +336,9 @@ ${tombstones.length ? `\nDeleted for good; do not write these again:\n${tombston
 ${FILE_FORMAT}
 
 ## Reply
-${REPLY_FORMAT}
+${REPLY_FORMAT}${input.title === undefined ? "" : `
+
+Put one more field into the object, before "memories": "title", what the whole conversation is about in 3 to 8 words (up to 15 Chinese characters), in its language, so that it can be found in a list.${input.title ? ` Its title so far is ${JSON.stringify(input.title)}; repeat that if it still fits.` : ""}`}
 
 ## Conversation since the last review
 ${input.transcript}
@@ -393,6 +408,8 @@ export interface MemoryAutopilotOptions {
   findSession: (sessionId: string) => Session | undefined;
   /** Records how far the review got, and persists the session. */
   saveCursor: (session: Session, turnId: string) => Promise<void>;
+  /** Whether sessions are to be named after what they are about. */
+  autoTitle?: () => boolean;
   now?: () => number;
 }
 
@@ -494,7 +511,10 @@ export class MemoryAutopilot {
     if (userTurns === 0 || !lastId) return;
     const ref = { botId: this.opts.botId, chatId: session.chatId, channelType: session.channelType };
     const seen: SeenMemories = new Map();
-    const prompt = buildReviewPrompt({ store: this.opts.store, ref, today: localDate(tz), tz, transcript: text, seen });
+    // A title somebody chose stays
+    const naming = () => Boolean(this.opts.autoTitle?.()) && (!session.title || Boolean(session.autoTitle));
+    const title = naming() ? session.title ?? "" : undefined;
+    const prompt = buildReviewPrompt({ store: this.opts.store, ref, today: localDate(tz), tz, transcript: text, seen, title });
 
     // An engine failure leaves the cursor where it was, so the next turn retries these
     const output = await this.opts.runSide({
@@ -513,6 +533,11 @@ export class MemoryAutopilot {
       this.opts.log.info({ chatId: session.chatId, turns: userTurns, ...result }, "Memory review saved what the chat taught");
     } else {
       this.opts.log.debug({ chatId: session.chatId, turns: userTurns }, "Memory review found nothing to keep");
+    }
+    const named = naming() ? parseTitle(output) : undefined;
+    if (named) {
+      session.title = named;
+      session.autoTitle = true;
     }
     await this.opts.saveCursor(session, lastId);
   }

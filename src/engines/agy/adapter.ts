@@ -17,7 +17,7 @@ import type {
   EngineProcess,
   EngineRuntimeConfig,
 } from "../types.js";
-import { discoverAgyCapabilities } from "./discovery.js";
+import { agyModelTier, discoverAgyCapabilities } from "./discovery.js";
 import { agyHooks, steerHookUrl, STEER_URL_ENV } from "../../steer/steer.js";
 import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../memory/prompt.js";
 
@@ -164,12 +164,12 @@ export class AgyEngineAdapter implements EngineAdapter {
       args.push("--model", activeModel);
     }
 
-    // Tiered Agy model IDs (e.g. gemini-4-argon-medium, gemini-3.8-flash-high) already encode their effort tier
-    // and reject a conflicting --effort flag with exit code 1.
-    const modelTierMatch = activeModel?.match(/-(low|medium|high)$/i);
+    // A model id that names its tier (gemini-4-argon-medium, gemini-4-hydrogen-xhigh) is that tier: Antigravity
+    // exits with code 1 when --effort comes with it, whatever effort the session or the bot's defaults hold
+    const modelTier = agyModelTier(activeModel);
     const rawEffort = session.engineEfforts?.agy ?? session.effort;
     const activeEffort = rawEffort ?? this.config.effort;
-    if (!modelTierMatch && activeEffort && ["low", "medium", "high"].includes(activeEffort.toLowerCase())) {
+    if (!modelTier && activeEffort && ["low", "medium", "high"].includes(activeEffort.toLowerCase())) {
       args.push("--effort", activeEffort.toLowerCase());
     }
 
@@ -226,9 +226,12 @@ export class AgyEngineAdapter implements EngineAdapter {
       workspaceDir: sessionDir,
       settings,
       stderr: collectStderr(proc),
-      output: new LineReader(proc.stdout, () => {
-        this.log.debug({ sessionId: session.sessionId }, "Agy wrote something between turns");
-      }),
+      // A process that could not be started (say, no file descriptors left) has no pipes
+      output: proc.stdout
+        ? new LineReader(proc.stdout, () => {
+            this.log.debug({ sessionId: session.sessionId }, "Agy wrote something between turns");
+          })
+        : undefined,
     };
 
     handleProcessErrors(proc, this.log, session.sessionId, () => {
@@ -348,6 +351,9 @@ export class AgyEngineAdapter implements EngineAdapter {
             yield { type: "result", result: "(Interrupted)", isError: false };
             return;
           }
+          // Antigravity may still be working on this turn; what it writes later would be read as the answer to the
+          // next message. The next turn resumes the conversation in a new process instead.
+          this.release(session.sessionId);
           yield { type: "error", message: msg };
           return;
         }

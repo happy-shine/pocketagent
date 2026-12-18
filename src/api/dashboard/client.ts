@@ -203,6 +203,8 @@ export function dashboardClient() {
     pal: null, fb: null,
   };
   let composing = false;
+  let sending = false;
+  let pressedOn = null;
   let pendingRender = false;
   const aliases = store.get("pa2.alias", {});
   const names = store.get("pa2.names", {});
@@ -286,11 +288,13 @@ export function dashboardClient() {
     S.lastSync = Date.now();
     onData(todo);
   }
+  const POLLED = { status: 1, pairings: 1, jobs: 1, sessions: 1, cron: 1 };
   function onData(kinds) {
     renderSide();
     renderDirty();
     const p = PAGES[ui.route.page];
-    if (kinds.length > 1 || kinds.some((k) => p.deps.includes(k))) renderMain();
+    // Config, models and skills feed every page; the polled kinds only matter to the pages that list them
+    if (kinds.some((k) => !POLLED[k] || p.deps.includes(k))) renderMain();
     else updateLive();
   }
 
@@ -728,6 +732,7 @@ export function dashboardClient() {
     if (a.matches("[data-filter]")) return true;
     return !a.matches("input,textarea,select");
   }
+  let lastRender = "";
   function renderMain(force) {
     if (!$("#body")) return;
     if (!force && !canAutoRender()) {
@@ -752,6 +757,14 @@ export function dashboardClient() {
       r = { html: `<div class="page"><div class="errbox">${ic("alert")}<div>${esc(err && err.stack ? err.stack : err)}</div></div></div>` };
     }
     const crumbs = [p.g === "op" ? L("运行", "Operate") : L("配置", "Configure")].concat(r.crumb || [p.t()]);
+    // A poll that changed nothing on this page leaves it alone: replacing it would drop a text selection,
+    // an open menu, and whatever the pointer was about to click
+    const sig = JSON.stringify([ui.route.page, crumbs, r.actions || "", S.online, r.html]);
+    if (!force && sig === lastRender && $("#body").firstChild) {
+      updateLive();
+      return;
+    }
+    lastRender = sig;
     $("#top").innerHTML = `<div class="crumb">${crumbs
       .map((c, i) => (i === crumbs.length - 1 ? `<b>${esc(c)}</b>` : `<span>${esc(c)}</span><i>/</i>`))
       .join("")}</div><div class="top-r">${r.actions || ""}${p.deps.length ? `<button class="sync" data-act="refresh" title="${L("立即刷新", "Refresh now")}"><span class="dot ${S.online ? "ok" : "err"}"></span><span data-sync>${syncText()}</span></button>` : ""}</div>`;
@@ -1227,16 +1240,17 @@ export function dashboardClient() {
       else if (!rc.data) body = `<div class="empty"><span class="spin"></span></div>`;
       else if (!runs.length) body = `<div class="empty">${L("还没有运行过", "Hasn't run yet")}${j.state.nextRunAt ? "<br>" + L("第一次运行：", "First run: ") + esc(fmtWhen(j.state.nextRunAt, S.cronTz)) : ""}</div>`;
       else {
-        const selNum = ui.cronRunSel[j.id] || runs[0].runNum;
+        const runKey = (r) => r.runNum + "-" + r.startedAt;
+        const selNum = ui.cronRunSel[j.id] || runKey(runs[0]);
         const last14 = runs.slice(0, 14).reverse();
         const pads = Array(14 - last14.length).fill(`<i class="e"></i>`).join("");
         const counted = runs.filter((r) => r.status !== "skipped");
         const okN = counted.filter((r) => r.status === "ok" || r.status === "silent").length;
         const cls = (s) => (s === "ok" ? "ok" : s === "silent" ? "silent" : s === "skipped" ? "skipped" : "err");
-        body = `<div class="strip-row">${L("最近 14 次", "Last 14")}<div class="strip">${pads}${last14.map((r) => `<i class="${cls(r.status)}${r.runNum === selNum ? " cur" : ""}" data-act="cronRun" data-id="${esc(j.id)}" data-n="${r.runNum}" title="#${r.runNum} ${esc(fullDate(r.startedAt, S.cronTz))}"></i>`).join("")}</div><span style="margin-left:auto">${counted.length ? L("成功率 ", "Success ") + Math.round((okN / counted.length) * 100) + "%" : ""}</span></div>` +
+        body = `<div class="strip-row">${L("最近 14 次", "Last 14")}<div class="strip">${pads}${last14.map((r) => `<i class="${cls(r.status)}${runKey(r) === selNum ? " cur" : ""}" data-act="cronRun" data-id="${esc(j.id)}" data-n="${esc(runKey(r))}" title="#${r.runNum} ${esc(fullDate(r.startedAt, S.cronTz))}"></i>`).join("")}</div><span style="margin-left:auto">${counted.length ? L("成功率 ", "Success ") + Math.round((okN / counted.length) * 100) + "%" : ""}</span></div>` +
           runs.slice(0, 30).map((r) => {
-            const open = r.runNum === selNum;
-            const head = `<div class="run-h" data-act="cronRun" data-id="${esc(j.id)}" data-n="${r.runNum}">${runPill(r.status)}<b>#${r.runNum}</b><span>${esc(fmtWhen(r.startedAt, S.cronTz))} · ${r.trigger === "manual" ? L("手动", "manual") : L("计划", "scheduled")}</span><span class="r">${r.status === "skipped" ? "" : esc(clock(r.finishedAt - r.startedAt))}</span></div>`;
+            const open = runKey(r) === selNum;
+            const head = `<div class="run-h" data-act="cronRun" data-id="${esc(j.id)}" data-n="${esc(runKey(r))}">${runPill(r.status)}<b>#${r.runNum}</b><span>${esc(fmtWhen(r.startedAt, S.cronTz))} · ${r.trigger === "manual" ? L("手动", "manual") : L("计划", "scheduled")}</span><span class="r">${r.status === "skipped" ? "" : esc(clock(r.finishedAt - r.startedAt))}</span></div>`;
             return `<div class="run${open ? " sel" : ""}">${head}${open ? `<div class="run-x">${runBody(r)}</div>` : ""}</div>`;
           }).join("");
       }
@@ -1392,7 +1406,11 @@ export function dashboardClient() {
   }
   function pollLogs() {
     if (ui.route.page !== "jobs") return;
-    for (const j of S.jobs) if (jobActive(j) && document.querySelector(`pre[data-log="${CSS.escape(j.id)}"]`)) fetchLog(j.id);
+    for (const j of S.jobs) {
+      // A job that ended since the last fetch still has its last lines (and exit message) to show
+      const stale = ui.logs[j.id] && ui.logs[j.id].status !== j.status;
+      if ((jobActive(j) || stale) && document.querySelector(`pre[data-log="${CSS.escape(j.id)}"]`)) fetchLog(j.id);
+    }
   }
 
   // ---------------------------------------------------------------- bots
@@ -1827,7 +1845,7 @@ export function dashboardClient() {
       size: "lg",
       title: L("人设 · ", "Persona · ") + esc(b.name),
       sub: esc(`~/.pocketagent/agents/${rt.botId}/SOUL.md`),
-      body: `<p class="hint" style="margin:0 0 10px">${L("Bot 的性格、口吻和行为准则。每次对话都会放进系统提示词里，保存后下一条消息生效。", "The bot's personality, tone and rules. It goes into the system prompt of every conversation from the next message on.")}</p><textarea class="app-input code" id="soulEd" style="min-height:380px" spellcheck="false">${L("加载中…", "Loading…")}</textarea>`,
+      body: `<p class="hint" style="margin:0 0 10px">${L("Bot 的性格、口吻和行为准则。每次对话都会放进系统提示词里，保存后下一条消息生效。", "The bot's personality, tone and rules. It goes into the system prompt of every conversation from the next message on.")}</p><textarea class="app-input code" id="soulEd" style="min-height:380px" spellcheck="false" disabled placeholder="${L("加载中…", "Loading…")}"></textarea>`,
       foot: `<span class="l" id="soul-state"></span><button class="btn ghost" data-act="closeModal">${L("取消", "Cancel")}</button><button class="btn primary" data-act="saveSoul" data-bot="${esc(rt.botId)}">${L("保存", "Save")}</button>`,
     });
     api(`/api/soul?bot_id=${enc(rt.botId)}`)
@@ -1835,6 +1853,8 @@ export function dashboardClient() {
         const ta = wrap.querySelector("#soulEd");
         if (ta) {
           ta.value = d.content || "";
+          ta.disabled = false;
+          ta.placeholder = "";
           ta.focus();
         }
         const st = wrap.querySelector("#soul-state");
@@ -2069,14 +2089,19 @@ export function dashboardClient() {
       const [botId, chatId] = key.split("|");
       const input = $("#composer");
       const text = ((input && input.value) || "").trim();
-      if (!text) return;
+      if (!text || sending) return;
+      sending = true;
       try {
         await api(`/api/send-message?chat_id=${enc(chatId)}&bot_id=${enc(botId)}`, { json: { text } });
-        ui.compose[key] = "";
-        if (input) input.value = "";
+        // The page may have been redrawn meanwhile; clear the box only if it still holds what was sent
+        const now = $("#composer");
+        if ((ui.compose[key] || "").trim() === text) ui.compose[key] = "";
+        if (now && now.dataset.composer === key && now.value.trim() === text) now.value = "";
         toast(L("已发送", "Sent"), "success");
       } catch (e) {
         fail(e);
+      } finally {
+        sending = false;
       }
     },
     files: (el) => {
@@ -2118,7 +2143,7 @@ export function dashboardClient() {
       renderMain(true);
     },
     cronRun: (el) => {
-      ui.cronRunSel[el.dataset.id] = ui.cronRunSel[el.dataset.id] === Number(el.dataset.n) && el.classList.contains("run-h") ? -1 : Number(el.dataset.n);
+      ui.cronRunSel[el.dataset.id] = ui.cronRunSel[el.dataset.id] === el.dataset.n && el.classList.contains("run-h") ? "none" : el.dataset.n;
       renderMain(true);
     },
     cronRaw: () => {
@@ -2302,7 +2327,10 @@ export function dashboardClient() {
     },
     soul: (el) => openSoul(Number(el.dataset.i)),
     saveSoul: async (el) => {
-      const content = $("#soulEd").value;
+      const ta = $("#soulEd");
+      // Still disabled: the current text has not arrived, and saving now would wipe the file
+      if (!ta || ta.disabled) return;
+      const content = ta.value;
       try {
         await api("/api/soul", { json: { bot_id: el.dataset.bot, content } });
         delete ui.soul[el.dataset.bot];
@@ -2328,11 +2356,11 @@ export function dashboardClient() {
       const name = $("#sk-name").value.trim();
       if (!name) return toast(L("请填写名称", "Name is required"), "error");
       try {
-        await api("/api/skills/new", { json: { name, description: $("#sk-desc").value.trim() } });
+        const d = await api("/api/skills/new", { json: { name, description: $("#sk-desc").value.trim() } });
         closeModal();
         toast(L("技能已创建并同步", "Skill created and synced"), "success");
         await load(["skills"]);
-        go("skills", name);
+        go("skills", (d.skill && d.skill.name) || name);
       } catch (e) {
         fail(e);
       }
@@ -2440,7 +2468,7 @@ export function dashboardClient() {
       go.apply(null, g.dataset.go.split("|"));
       return;
     }
-    if (e.target.classList.contains("scrim") && !e.target.dataset.palscrim) closeModal();
+    if (e.target.classList.contains("scrim") && !e.target.dataset.palscrim && pressedOn === e.target) closeModal();
   }
   function onInput(e) {
     const t = e.target;
@@ -2569,8 +2597,10 @@ export function dashboardClient() {
       }
       return;
     }
-    if (t.id === "composer" && e.key === "Enter" && !e.isComposing) {
+    // keyCode 229: Safari reports the Enter that confirms an IME candidate after composition has ended
+    if (t.id === "composer" && e.key === "Enter" && !e.isComposing && e.keyCode !== 229) {
       e.preventDefault();
+      if (e.repeat) return;
       return ACT.send({ dataset: { key: t.dataset.composer } });
     }
     if (t.id === "grp-add" && e.key === "Enter") {
@@ -2594,6 +2624,7 @@ export function dashboardClient() {
     applyTheme();
     if (window.matchMedia) window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => theme === "system" && applyTheme());
     mountShell();
+    document.addEventListener("mousedown", (e) => (pressedOn = e.target), true);
     document.addEventListener("click", onClick);
     document.addEventListener("input", onInput);
     document.addEventListener("change", onChange);

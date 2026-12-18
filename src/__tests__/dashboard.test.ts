@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
 import { saveConfig, parseConfig } from "../config/loader.js";
-import { getDashboardHtml } from "../api/dashboard-html.js";
-import { describeCron, renderMarkdown, renderRich, splitReply } from "../api/dashboard/lib.js";
+import { createHash } from "node:crypto";
+import { getDashboardCsp, getDashboardHtml } from "../api/dashboard-html.js";
+import { describeCron, renderMarkdown, renderRich, renderTgHtml, splitReply } from "../api/dashboard/lib.js";
 import { ApiServer } from "../api/server.js";
 
 describe("PocketAgent Dashboard & Hot-Update System", () => {
@@ -447,5 +448,51 @@ bots:
     } finally {
       await server.stop();
     }
+  });
+});
+
+describe("dashboard rendering of text from chats and files", () => {
+  /** The tags of the markup with every quoted attribute value emptied: what is left is tag and attribute names. */
+  const outsideAttributes = (html: string) => (html.match(/<[^>]*>/g) ?? []).join("").replace(/"[^"]*"/g, '""');
+
+  it("never lets a URL add attributes to the link written for it", () => {
+    for (const text of [
+      "[x](https://a.example/(https://b.example/onmouseover=alert`1`//)",
+      "[x](https://a.example/\"onmouseover=alert`1`)",
+      "https://a.example/'onmouseover=alert`1`",
+      "**[x](https://a.example/(https://b.example/onfocus=alert`1`//)**",
+      "| a |\n| --- |\n| [x](https://a.example/(https://b.example/onmouseover=alert`1`//) |",
+    ]) {
+      const html = renderMarkdown(text);
+      expect(outsideAttributes(html), text).not.toMatch(/on[a-z]+\s*=/i);
+      expect(html.match(/<a /g) ?? [], text).toHaveLength(1);
+    }
+  });
+
+  it("still formats code, bold, links and bare URLs, each once", () => {
+    expect(renderMarkdown("see https://a.example/x?y=1&z=2, `<b>` and **bold `c`** [docs](https://d.example)")).toBe(
+      '<p>see <a href="https://a.example/x?y=1&amp;z=2," target="_blank" rel="noopener noreferrer">https://a.example/x?y=1&amp;z=2,</a> ' +
+        "<code>&lt;b&gt;</code> and <strong>bold <code>c</code></strong> " +
+        '<a href="https://d.example" target="_blank" rel="noopener noreferrer">docs</a></p>',
+    );
+  });
+
+  it("shows $ sequences in a list item as they were written", () => {
+    expect(renderMarkdown("- price\n  costs $& or $' or $1")).toContain("costs $&amp; or $&#039; or $1</span></div>");
+  });
+
+  it("shows the entities of a Telegram reply as characters", () => {
+    expect(renderTgHtml("<b>a &lt;tag&gt; &amp; b</b>")).toBe('<div class="tg"><b>a &lt;tag&gt; &amp; b</b></div>');
+    expect(renderTgHtml("<script>alert(1)</script> &lt;script&gt;")).not.toContain("<script");
+  });
+
+  it("allows only the page's own script to run", () => {
+    const scripts = [...getDashboardHtml().matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const csp = getDashboardCsp();
+    expect(csp).toContain(`script-src 'sha256-${createHash("sha256").update(scripts[0]).digest("base64")}'`);
+    expect(csp).toContain("default-src 'none'");
+    expect(csp).not.toMatch(/script-src[^;]*unsafe/);
+    // Inline handlers would be blocked by that policy, so the page must not rely on any
+    expect(getDashboardHtml()).not.toMatch(/<[a-z][^<>]* on[a-z]+="/);
   });
 });

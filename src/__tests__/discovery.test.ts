@@ -1,5 +1,8 @@
 import { describe, it, expect } from "vitest";
-import { discoverAgyCapabilities } from "../engines/agy/discovery.js";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { agyModelTier, discoverAgyCapabilities } from "../engines/agy/discovery.js";
 import { discoverClaudeCapabilities } from "../engines/claude/discovery.js";
 import { discoverCodexCapabilities } from "../engines/codex/discovery.js";
 
@@ -15,6 +18,24 @@ describe("Engine Capabilities Discovery", () => {
     // Custom model is merged
     expect(caps.models.some((m) => m.id === "custom-gemini")).toBe(true);
   }, 15000);
+
+  it("offers an Antigravity model that names its tier only that tier", async () => {
+    expect(["gemini-4-hydrogen-xhigh", "gemini-4-argon-medium", "gemini-4-carbon-max", "gemini-3.8-flash-high-preview", "claude-opus-4-6-thinking", "max-1", undefined].map(agyModelTier))
+      .toEqual(["xhigh", "medium", "max", "high", undefined, undefined, undefined]);
+
+    const dir = mkdtempSync(join(tmpdir(), "pa-agy-models-"));
+    try {
+      const binary = join(dir, "agy");
+      writeFileSync(binary, `#!/bin/sh\nprintf 'Fetching available models...\\ngemini-4-hydrogen-xhigh\\tGemini 4 Hydrogen (XHigh)\\nclaude-opus-4-6-thinking\\tClaude Opus 4.6 (Thinking)\\n'\n`);
+      chmodSync(binary, 0o755);
+      const { models } = await discoverAgyCapabilities(binary, [], true);
+      expect(models.find((m) => m.id === "gemini-4-hydrogen-xhigh")).toMatchObject({ defaultEffort: "xhigh", supportedEfforts: [{ id: "xhigh" }] });
+      expect(models.find((m) => m.id === "claude-opus-4-6-thinking")?.supportedEfforts?.map((e) => e.id)).toEqual(["low", "medium", "high"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      await discoverAgyCapabilities("agy", [], true).catch(() => {});
+    }
+  }, 20000);
 
   it("discovers Claude capabilities dynamically, including modern models and custom models", async () => {
     const caps = await discoverClaudeCapabilities("claude", [

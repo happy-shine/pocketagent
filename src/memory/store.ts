@@ -162,8 +162,7 @@ function readRegularFile(path: string, maxBytes?: number): string | null {
 
 export function readIndex(dir: string): MemoryIndex {
   const raw = readRegularFile(join(dir, MEMORY_INDEX)) ?? "";
-  const index = truncateIndex(raw);
-  return { ...index, text: redactSecrets(index.text).text };
+  return truncateIndex(redactSecrets(raw).text);
 }
 
 /** `name`, `description` and `type` from a file's frontmatter, if it starts with one. */

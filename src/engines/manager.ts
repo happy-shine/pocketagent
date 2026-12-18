@@ -20,9 +20,14 @@ export class EngineManager {
   private memoryRoot: string;
   private memoryEnabled = false;
   private contextLimitTokens = 0;
+  // What each engine's model list was read with. The lists are cached for a while, and one read before the config
+  // changed (another binary, a custom model added) must not outlive that change.
+  private capabilitySources = new Map<EngineType, string>();
+  private staleCapabilities = new Set<EngineType>();
 
   constructor(config: GatewayConfig, log: Logger, apiPort: number, dataDir: string) {
     this.log = log.child({ module: "engine-manager" });
+    this.noteCapabilitySources(config);
 
     const maxProcesses = config.engines.maxProcesses;
     const idleTimeoutMs = config.engines.idleTimeoutMs;
@@ -152,7 +157,17 @@ export class EngineManager {
   }
 
   async getCapabilities(type: EngineType, forceRefresh?: boolean): Promise<EngineCapabilities> {
-    return this.getAdapter(type).getCapabilities(forceRefresh);
+    const stale = this.staleCapabilities.delete(type);
+    return this.getAdapter(type).getCapabilities(forceRefresh || stale);
+  }
+
+  private noteCapabilitySources(config: GatewayConfig): void {
+    for (const type of ["claude", "codex", "agy", "grok"] as const) {
+      const source = JSON.stringify([config.engines[type].binary, config.engines[type].customModels]);
+      const before = this.capabilitySources.get(type);
+      if (before !== undefined && before !== source) this.staleCapabilities.add(type);
+      this.capabilitySources.set(type, source);
+    }
   }
 
   acquire(session: Session, botId: string, botExtraArgs?: string[], identity?: BotIdentity): EngineProcess {
@@ -205,6 +220,7 @@ export class EngineManager {
   }
 
   updateConfig(config: GatewayConfig): void {
+    this.noteCapabilitySources(config);
     const maxProcesses = config.engines.maxProcesses;
     const idleTimeoutMs = config.engines.idleTimeoutMs;
     const contextLimitTokens = config.engines.contextLimitTokens;
@@ -280,9 +296,9 @@ export class EngineManager {
 
   async getAllCapabilities(forceRefresh?: boolean): Promise<Record<string, EngineCapabilities>> {
     const result: Record<string, EngineCapabilities> = {};
-    for (const [type, adapter] of this.adapters.entries()) {
+    for (const type of this.adapters.keys()) {
       try {
-        result[type] = await adapter.getCapabilities(forceRefresh);
+        result[type] = await this.getCapabilities(type, forceRefresh);
       } catch {
         result[type] = { models: [], efforts: [], supportsEffort: false, supportsCustomModel: false };
       }

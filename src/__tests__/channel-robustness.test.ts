@@ -119,6 +119,16 @@ describe("Telegram updates", () => {
     expect(onMessage).toHaveBeenCalledTimes(1);
   });
 
+  it("does not take a message in a forum topic for a reply to the topic's first message", () => {
+    const { events, onMessage, ctx } = setup();
+    const topic = { message_thread_id: 7, is_topic_message: true, reply_to_message: { message_id: 7, date: 1, chat: { id: 42 }, from: { id: 5, first_name: "Admin" }, forum_topic_created: { name: "Builds", icon_color: 1 } } };
+    events["message:text"](ctx({ text: "@mybot how is the build", ...topic }, "supergroup"));
+    expect(onMessage.mock.calls[0][0]).toMatchObject({ text: "how is the build", threadId: "7", replyToMessageId: undefined, replySenderName: undefined });
+    // and so a message that does not name the bot is not for it merely because of that "reply"
+    events["message:text"](ctx({ text: "anyone around?", ...topic, reply_to_message: { ...topic.reply_to_message, from: { id: 99, first_name: "mybot" } } }, "supergroup"));
+    expect(onMessage).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the whole argument of a command on the next line", () => {
     const { commands, onQueue, ctx } = setup();
     commands.queue(ctx({ text: "/queue\nfix the login bug" }));

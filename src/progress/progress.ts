@@ -126,6 +126,8 @@ export class ProgressTracker {
   // Set while an interim message is posted, so the progress message is not sent or edited in between
   private holdProgress = false;
   private lastInterim = "";
+  // The messages that last interim text was posted as
+  private lastInterimIds: string[] = [];
   private stream: boolean;
   private rich: boolean;
   // Set while the chat shows the turn as a draft instead of a card
@@ -334,13 +336,17 @@ export class ProgressTracker {
     try {
       await this.flushInFlight;
       this.lastInterim = text;
-      const id = await this.channel.send({
+      const message = {
         chatId: this.chatId,
         replyToMessageId: this.replyToMessageId,
         ...this.format(text),
         ...(silent ? { silent } : { important: true }),
-      });
-      if (id) this.interimIds.push(id);
+      };
+      // A long text arrives as several messages, all of which belong to the turn
+      const ids = (this.channel.sendMessages ? await this.channel.sendMessages(message) : [await this.channel.send(message)])
+        .filter(Boolean);
+      this.interimIds.push(...ids);
+      this.lastInterimIds = ids;
       // The next update posts the progress message again, below the interim text
       await this.repostBelow();
     } finally {
@@ -377,13 +383,15 @@ export class ProgressTracker {
     this.interimBlocks = [];
     await this.flushInterim();
     await this.settle();
-    let posted: string | undefined;
+    let posted: string[] = [];
     if (!text) {
       text = this.lastInterim;
-      posted = this.interimIds.at(-1);
+      posted = this.lastInterimIds;
     }
     if (text) await this.sendInterim(text, false);
-    if (text && posted) await this.channel.deleteMessage?.(this.chatId, posted).catch(() => {});
+    if (text) {
+      for (const id of posted) await this.channel.deleteMessage?.(this.chatId, id).catch(() => {});
+    }
     await this.removeCard();
   }
 

@@ -18,6 +18,8 @@ import type {
 const MAX_SLEEP_MS = 60_000;
 const BUSY_RETRY_MS = 5_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
+// Longer timers overflow (setTimeout takes about 24.8 days at most) and would fire at once
+const MAX_RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
 const MAX_STORED_OUTPUT_CHARS = 20_000;
 const MAX_PROMPT_CHARS = 8000;
 const MAX_NAME_CHARS = 60;
@@ -59,7 +61,12 @@ export class Scheduler {
           }
           job.state.nextRunAt = job.schedule.at;
         } else {
-          job.state.nextRunAt = computeNextRun(job.schedule, now);
+          try {
+            job.state.nextRunAt = computeNextRun(job.schedule, now);
+          } catch (err) {
+            // A schedule edited by hand, or written by another version: the other tasks must still load
+            this.pause(job, `Invalid schedule: ${err instanceof Error ? err.message : String(err)}`);
+          }
         }
       }
       this.jobs.set(job.id, job);
@@ -312,7 +319,7 @@ export class Scheduler {
       trigger,
       scheduledAt,
       startedAt,
-      timeoutMs: job.timeoutMs ?? this.opts.getSettings().defaultTimeoutMs,
+      timeoutMs: Math.min(job.timeoutMs ?? this.opts.getSettings().defaultTimeoutMs, MAX_RUN_TIMEOUT_MS),
     };
     this.log.info({ jobId: job.id, name: job.name, runNum: run.runNum, trigger }, "Running scheduled task");
 
@@ -381,8 +388,13 @@ export class Scheduler {
     job.updatedAt = Date.now();
   }
 
+  /** Called from the timer, where an error (a full disk) would end the gateway as an uncaught exception. */
   private persist(): void {
-    this.opts.store.saveJobs([...this.jobs.values()]);
+    try {
+      this.opts.store.saveJobs([...this.jobs.values()]);
+    } catch (err) {
+      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "Could not save the scheduled tasks");
+    }
   }
 
   private newId(): string {
@@ -405,6 +417,9 @@ function validateJobFields(fields: { engine?: string; timeoutMs?: number }): str
   }
   if (fields.timeoutMs !== undefined && (!Number.isFinite(fields.timeoutMs) || fields.timeoutMs <= 0)) {
     return "timeoutMs must be a positive number";
+  }
+  if (fields.timeoutMs !== undefined && fields.timeoutMs > MAX_RUN_TIMEOUT_MS) {
+    return `A run can take at most ${MAX_RUN_TIMEOUT_MS / 3_600_000} hours (timeout_minutes up to ${MAX_RUN_TIMEOUT_MS / 60_000})`;
   }
   return null;
 }

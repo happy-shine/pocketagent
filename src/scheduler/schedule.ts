@@ -83,7 +83,9 @@ export function parseScheduleInput(
   return { error: "Missing schedule: provide `cron` (e.g. \"0 8 * * *\") or `at` (ISO 8601 time)" };
 }
 
-const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2}))?)?$/;
+const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?$/;
+// A time that says where it is: "Z" or an offset like +08:00
+const ZONED_DATETIME_RE = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
 
 /**
  * Parses an ISO 8601 time; a wall-clock time without offset ("2026-10-04 09:00") is read in `tz`, and a date alone as
@@ -91,7 +93,8 @@ const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d
  */
 export function parseDateTime(text: string, tz: string): number {
   const m = NAIVE_DATETIME_RE.exec(text.trim());
-  if (!m) return Date.parse(text);
+  // Anything else without an offset would be read in the machine's timezone rather than `tz`
+  if (!m) return ZONED_DATETIME_RE.test(text.trim()) ? Date.parse(text) : NaN;
   const [y, mo, d, h, mi, sec] = m.slice(1).map((v) => Number(v ?? 0));
   const asUtc = Date.UTC(y, mo - 1, d, h, mi, sec);
   // Date.UTC rolls 02-31 over to 3 March and 25:00 to the next day

@@ -14,6 +14,27 @@ const DEFAULT_AGY_EFFORTS: EffortInfo[] = [
   { id: "high", label: "High" },
 ];
 
+const TIER_LABELS: Record<string, string> = {
+  none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max",
+};
+
+/**
+ * The reasoning tier a model id carries, as in gemini-4-argon-medium or gemini-4-hydrogen-xhigh. Such a model
+ * is that tier: Antigravity exits with code 1 when --effort is passed along with it.
+ */
+export function agyModelTier(id: string | undefined): string | undefined {
+  const parts = (id ?? "").toLowerCase().split("-").slice(1);
+  return parts.reverse().find((part) => part in TIER_LABELS);
+}
+
+/** What a model listed by Antigravity can be set to: its own tier only, or any effort when its id names none. */
+function agyModel(id: string, label: string): ModelInfo {
+  const tier = agyModelTier(id);
+  return tier
+    ? { id, label, defaultEffort: tier, supportedEfforts: [{ id: tier, label: TIER_LABELS[tier] }] }
+    : { id, label, defaultEffort: "medium", supportedEfforts: DEFAULT_AGY_EFFORTS };
+}
+
 export async function discoverAgyCapabilities(
   binary: string = "agy",
   customModels: ModelInfo[] = [],
@@ -38,27 +59,13 @@ export async function discoverAgyCapabilities(
       if (parts.length >= 2) {
         const id = parts[0].trim();
         const label = parts[1].trim();
-        if (id && label) {
-          const tier = id.match(/-(low|medium|high)$/i)?.[1]?.toLowerCase() ?? "medium";
-          models.push({
-            id,
-            label,
-            defaultEffort: tier,
-            supportedEfforts: DEFAULT_AGY_EFFORTS,
-          });
-        }
+        if (id && label) models.push(agyModel(id, label));
       } else {
         const match = line.match(/^([a-zA-Z0-9._-]+)\s{2,}(.+)$/);
         if (match) {
           const id = match[1].trim();
           const label = match[2].trim();
-          const tier = id.match(/-(low|medium|high)$/i)?.[1]?.toLowerCase() ?? "medium";
-          models.push({
-            id,
-            label,
-            defaultEffort: tier,
-            supportedEfforts: DEFAULT_AGY_EFFORTS,
-          });
+          models.push(agyModel(id, label));
         }
       }
     }
@@ -66,13 +73,13 @@ export async function discoverAgyCapabilities(
     // If CLI models command fails, fall back to known models
     if (models.length === 0) {
       models.push(
-        { id: "gemini-4-argon-high", label: "Gemini 4 Argon (High)", defaultEffort: "high", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "gemini-4-argon-medium", label: "Gemini 4 Argon (Medium)", defaultEffort: "medium", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "gemini-4-argon-low", label: "Gemini 4 Argon (Low)", defaultEffort: "low", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "gemini-3.8-flash-high", label: "Gemini 3.8 Flash (High)", defaultEffort: "high", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "gemini-3.8-flash-medium", label: "Gemini 3.8 Flash (Medium)", defaultEffort: "medium", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", defaultEffort: "high", supportedEfforts: DEFAULT_AGY_EFFORTS },
-        { id: "claude-opus-4-6-thinking", label: "Claude Opus 4.6 (Thinking)", defaultEffort: "high", supportedEfforts: DEFAULT_AGY_EFFORTS },
+        agyModel("gemini-4-argon-high", "Gemini 4 Argon (High)"),
+        agyModel("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
+        agyModel("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+        agyModel("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+        agyModel("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
+        { ...agyModel("claude-sonnet-4-6", "Claude Sonnet 4.6"), defaultEffort: "high" },
+        { ...agyModel("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"), defaultEffort: "high" },
       );
     }
   }

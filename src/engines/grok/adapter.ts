@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { LineReader } from "../line-reader.js";
+import { terminate } from "../process-errors.js";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
 import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
@@ -202,7 +203,8 @@ export class GrokEngineAdapter implements EngineAdapter {
 
     // Pass the prompt through a file to stay clear of per-argument length limits
     const promptFile = join(tmpdir(), `pocketagent-grok-${randomUUID()}.md`);
-    writeFileSync(promptFile, fullPrompt);
+    // It holds the chat's messages, and the temp folder may be shared with other users
+    writeFileSync(promptFile, fullPrompt, { mode: 0o600 });
 
     const spawnCmd = buildGrokSpawnArgs({
       binary: this.config.binary,
@@ -231,17 +233,27 @@ export class GrokEngineAdapter implements EngineAdapter {
     proc.stderr?.on("data", (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-MAX_STDERR_LENGTH);
     });
+    // "exit" rather than "close": a command Grok left running may hold the pipes open long after it is gone
     const exited = new Promise<{ code: number | null; spawnError?: Error }>((resolve) => {
-      proc.once("error", (err) => resolve({ code: null, spawnError: err }));
-      proc.once("close", (code) => resolve({ code }));
+      proc.on("error", (err) => resolve({ code: null, spawnError: err }));
+      proc.once("exit", (code) => resolve({ code }));
     });
 
     const mapper = new GrokEventMapper();
     let sawEvent = false;
     let sawResult = false;
-    const lines = new LineReader(proc.stdout).lines();
 
     try {
+      if (!proc.stdout) {
+        const { spawnError } = await exited;
+        const message = `Could not start Grok${spawnError ? `: ${spawnError.message}` : ""}`;
+        yield { type: "error", message };
+        yield { type: "result", result: message, isError: true };
+        return "ok";
+      }
+      const reader = new LineReader(proc.stdout);
+      proc.once("exit", () => setTimeout(() => reader.end(), 1000).unref());
+      const lines = reader.lines();
       for await (const line of lines) {
         const jsonEvent = parseGrokJsonLine(line);
         if (!jsonEvent) continue;
@@ -296,7 +308,7 @@ export class GrokEngineAdapter implements EngineAdapter {
       }
       return "ok";
     } finally {
-      if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM");
+      terminate(proc);
       rmSync(promptFile, { force: true });
     }
   }
@@ -307,8 +319,12 @@ export class GrokEngineAdapter implements EngineAdapter {
     if (!ep?.busy || !ep.process || ep.process.exitCode !== null || ep.process.signalCode !== null) {
       return false;
     }
+    const proc = ep.process;
     this.interrupted.add(sessionId);
-    return ep.process.kill("SIGINT");
+    if (!proc.kill("SIGINT")) return false;
+    // A Grok that does not react to the interrupt must not keep the turn running
+    setTimeout(() => terminate(proc), 5000).unref();
+    return true;
   }
 
   hasProcess(sessionId: string): boolean {
@@ -337,18 +353,14 @@ export class GrokEngineAdapter implements EngineAdapter {
     const ep = this.processes.get(sessionId);
     if (!ep) return;
     this.clearIdleTimer(sessionId);
-    if (ep.process && ep.process.exitCode === null && ep.process.signalCode === null) {
-      ep.process.kill("SIGTERM");
-    }
+    if (ep.process) terminate(ep.process);
     this.processes.delete(sessionId);
   }
 
   async shutdown(): Promise<void> {
     for (const [id, ep] of this.processes) {
       this.clearIdleTimer(id);
-      if (ep.process && ep.process.exitCode === null) {
-        ep.process.kill("SIGTERM");
-      }
+      if (ep.process) terminate(ep.process);
     }
     this.processes.clear();
   }

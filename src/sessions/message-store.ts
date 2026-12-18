@@ -69,19 +69,24 @@ export class MessageStore {
     this.write(chatId, { id, op: "delete" } satisfies MessageChange);
   }
 
-  getRecent(chatId: string, limit = 50): StoredMessage[] {
-    const filePath = join(this.dir, `${chatId}.jsonl`);
+  /**
+   * The latest messages of a chat. With `topic`, only those of that forum topic (`threadId` undefined: outside any
+   * topic): the other topics of a busy group must not push a topic's own messages out of the window.
+   */
+  getRecent(chatId: string, limit = 50, topic?: { threadId: string | undefined }): StoredMessage[] {
+    const filePath = this.pathFor(chatId);
     if (!existsSync(filePath)) return [];
     const lines = readFileSync(filePath, "utf-8").trim().split("\n").filter(Boolean);
     // Edits and deletions take lines too; read past them so `limit` messages remain
     const messages = new Map<string, StoredMessage>();
-    for (const line of lines.slice(-limit * 2)) {
+    for (const line of lines.slice(-limit * (topic ? 20 : 2))) {
       let entry: StoredMessage | MessageChange;
       try {
         entry = JSON.parse(line);
       } catch {
         continue;
       }
+      if (topic && !("op" in entry) && entry.threadId !== topic.threadId) continue;
       if ("op" in entry) {
         const msg = messages.get(entry.id);
         if (entry.op === "delete") messages.delete(entry.id);
@@ -110,6 +115,11 @@ export class MessageStore {
   }
 
   private write(chatId: string, entry: StoredMessage | MessageChange): void {
-    appendFileSync(join(this.dir, `${chatId}.jsonl`), JSON.stringify(entry) + "\n");
+    appendFileSync(this.pathFor(chatId), JSON.stringify(entry) + "\n");
+  }
+
+  /** Chat ids are numbers on both platforms; one that reaches here through the API must not name another file. */
+  private pathFor(chatId: string): string {
+    return join(this.dir, `${chatId.replace(/[^A-Za-z0-9_-]/g, "_")}.jsonl`);
   }
 }

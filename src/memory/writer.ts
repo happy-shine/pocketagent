@@ -55,20 +55,38 @@ export function parseMemoryMeta(text: string): { name?: string; description?: st
   const m = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text.replace(/^﻿/, ""));
   if (!m) return out;
   const unquote = (v: string) => v.trim().replace(/^(["'])(.*)\1$/, "$2");
+  // The format shown to the model explains fields in trailing comments, which it sometimes copies
+  const uncomment = (v: string) => v.replace(/\s+#.*$/, "");
   for (const line of m[1].split(/\r?\n/)) {
     const kv = /^(\s*)([A-Za-z_]+):\s*(.*)$/.exec(line);
     if (!kv) continue;
     const [, indent, key, value] = kv;
     if (!indent && key === "name") out.name = unquote(value);
     else if (!indent && key === "description") out.description = unquote(value);
-    else if (key === "type") out.type = unquote(value);
-    else if (key === "expires") out.expires = unquote(value) || undefined;
+    else if (key === "type") out.type = unquote(uncomment(value));
+    else if (key === "expires") out.expires = unquote(uncomment(value)) || undefined;
     else if (key === "aliases") {
-      const list = /^\[(.*)\]$/.exec(value.trim());
+      const list = /^\[(.*)\]$/.exec(uncomment(value).trim());
       if (list) out.aliases = list[1].split(",").map(unquote).filter(Boolean);
     }
   }
   return out;
+}
+
+/**
+ * Whether lower-case text uses an alias. One written in Latin letters and digits counts only as a word of its own:
+ * "ai" is not in "said", nor a ticker like "net" in "internet". Other scripts have no word breaks to go by.
+ */
+function mentions(hay: string, alias: string): boolean {
+  if (!/^[a-z0-9][a-z0-9 ._+#-]*$/.test(alias)) return hay.includes(alias);
+  let at = hay.indexOf(alias);
+  while (at >= 0) {
+    const before = hay[at - 1];
+    const after = hay[at + alias.length];
+    if (!(before && /[a-z0-9]/.test(before)) && !(after && /[a-z0-9]/.test(after))) return true;
+    at = hay.indexOf(alias, at + 1);
+  }
+  return false;
 }
 
 export class MemoryWriter {
@@ -181,7 +199,7 @@ export class MemoryWriter {
         continue;
       }
       for (const e of entries) {
-        if (e.aliases.some((a) => a.length >= 2 && hay.includes(a.toLowerCase()))) {
+        if (e.aliases.some((a) => a.length >= 2 && mentions(hay, a.toLowerCase()))) {
           hits.push({ scope, entry: e, path: join(this.scopeDir(scope, ref), e.file) });
           if (hits.length >= max) return hits;
         }

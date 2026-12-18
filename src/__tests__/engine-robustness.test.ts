@@ -138,6 +138,74 @@ process.stdin.on("end", () => {
     expect(session.codexSessionId).toBe("fresh");
   });
 
+  it("keeps what a Claude subagent wrote for the main agent out of the chat", async () => {
+    const adapter = make(ClaudeEngineAdapter, "claude", `
+onLine(() => {
+  out({ type: "assistant", parent_tool_use_id: "toolu_1", message: { content: [{ type: "text", text: "subagent notes" }], usage: { input_tokens: 900000 } } });
+  out({ type: "assistant", message: { content: [{ type: "text", text: "main answer" }], usage: { input_tokens: 1200 } } });
+  out({ type: "result", session_id: "conv", result: "main answer" });
+});`);
+    const session = makeSession("claude");
+    const said = (await ask(adapter, session)).filter((e) => e.type === "text").map((e: any) => e.text).join("");
+    expect(said).toContain("main answer");
+    expect(said).not.toContain("subagent notes");
+    expect(session.usage?.contextTokens ?? 0).toBeLessThan(900000);
+  });
+
+  it("does not read what Antigravity wrote after a failed turn as the next answer", async () => {
+    const adapter = make(AgyEngineAdapter, "agy", `
+const say = (t) => { out({ event: "step_update", step_update: { step_type: "agent_response", text_delta: t } }); out({ event: "result", result: { status: "DONE", response: t } }); };
+onLine((m) => {
+  if (!m.message.content.includes("first question")) return setTimeout(() => say("answer two"), 400);
+  out({ event: "error", message: "tool crashed" });
+  // still at work on the first question when the second one arrives
+  setTimeout(() => say("late answer one"), 150);
+});`);
+    const session = makeSession("agy");
+    expect((await ask(adapter, session, "first question")).some((e) => e.type === "error")).toBe(true);
+    expect((await ask(adapter, session, "second question")).at(-1)).toMatchObject({ type: "result", result: "answer two" });
+  });
+
+  it("finishes a Codex turn although a program it left running still holds its output", async () => {
+    const adapter = make(CodexEngineAdapter, "codex", `
+process.stdin.resume();
+process.stdin.on("end", () => {
+  // a dev server started by the agent: it inherits stdout and outlives the CLI
+  require("child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 20000)"], { stdio: ["ignore", "inherit", "inherit"], detached: true }).unref();
+  out({ type: "thread.started", thread_id: "t" });
+  out({ type: "item.completed", item: { type: "agent_message", text: "started the server" } });
+  out({ type: "turn.completed", usage: {} });
+  process.exit(0);
+});`);
+    const started = Date.now();
+    const events = await ask(adapter, makeSession("codex"));
+    expect(events).toContainEqual(expect.objectContaining({ type: "text", text: "started the server" }));
+    expect(events.at(-1)).toMatchObject({ type: "result", isError: false });
+    expect(Date.now() - started).toBeLessThan(8000);
+  }, 15_000);
+
+  it("never passes --effort along with an Antigravity model that names its tier", async () => {
+    // Like the real CLI: a tiered model together with --effort ends it with code 1 before the turn starts
+    const adapter = make(AgyEngineAdapter, "agy", `
+const tiered = /-(none|minimal|low|medium|high|xhigh|max)(-|$)/.test(arg("--model") || "");
+if (tiered && process.argv.includes("--effort")) { console.error("model already sets the reasoning effort"); process.exit(1); }
+onLine(() => out({ event: "result", result: { status: "DONE", response: "ok " + arg("--model") + " " + (process.argv.includes("--effort") ? arg("--effort") : "no-effort") } }));`);
+    for (const model of ["gemini-4-hydrogen-xhigh", "gemini-4-argon-high", "gemini-4-carbon-max", "gemini-3.8-flash-minimal"]) {
+      const session = makeSession("agy", { sessionId: model, engineModels: { agy: model }, engineEfforts: { agy: "medium" }, effort: "low" });
+      expect((await ask(adapter, session)).at(-1), model).toMatchObject({ type: "result", result: `ok ${model} no-effort`, isError: false });
+    }
+    // A model without a tier of its own still takes the effort chosen for it
+    const plain = makeSession("agy", { sessionId: "plain", engineModels: { agy: "claude-opus-4-6-thinking" }, engineEfforts: { agy: "medium" } });
+    expect((await ask(adapter, plain)).at(-1)).toMatchObject({ result: "ok claude-opus-4-6-thinking medium" });
+  });
+
+  it("says why Antigravity quit when it rejects its arguments, instead of an empty answer", async () => {
+    const adapter = make(AgyEngineAdapter, "agy", `console.error("Error: unknown reasoning effort"); process.exit(1);`);
+    const events = await ask(adapter, makeSession("agy"));
+    expect(events.find((e) => e.type === "error")).toMatchObject({ message: expect.stringMatching(/code 1.*unknown reasoning effort/s) });
+    expect(events.at(-1)).toMatchObject({ type: "result", isError: true });
+  });
+
   it("reports /stop on Antigravity as an interruption, not an error", async () => {
     const adapter = make(AgyEngineAdapter, "agy", `
 onLine(() => out({ event: "step_update", step_update: { step_type: "agent_response", text_delta: "working" } }));

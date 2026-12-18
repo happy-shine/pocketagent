@@ -35,13 +35,16 @@ import { prepareDiscordText } from "./formatter.js";
 // A suggested answer that looks like a bot menu's "model:opus" is marked as text
 const SAY_PREFIX = "say:";
 
-/** Buttons that answer with their own label; Discord allows five in a row, and no two with the same id. */
-function choiceRow(labels: string[]): ActionRowBuilder<ButtonBuilder> {
+/** Buttons that answer with their own label; Discord allows five in a row, five rows, and no two with the same id. */
+function choiceRows(labels: string[]): ActionRowBuilder<ButtonBuilder>[] {
   const ids = new Map(labels.map((label) => [(label.includes(":") ? SAY_PREFIX + label : label).slice(0, 100), label]));
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    [...ids].slice(0, 5).map(([id, label]) =>
-      new ButtonBuilder().setCustomId(id).setLabel(label.slice(0, 80)).setStyle(ButtonStyle.Secondary)),
-  );
+  const buttons = [...ids].slice(0, 25).map(([id, label]) =>
+    new ButtonBuilder().setCustomId(id).setLabel(label.slice(0, 80)).setStyle(ButtonStyle.Secondary));
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+  for (let i = 0; i < buttons.length; i += 5) {
+    rows.push(new ActionRowBuilder<ButtonBuilder>().addComponents(buttons.slice(i, i + 5)));
+  }
+  return rows;
 }
 
 /**
@@ -386,6 +389,8 @@ export class DiscordAdapter implements ChannelAdapter {
 
       // Ignore bot's own messages to avoid infinite feedback loops
       if (client.user && message.author.id === client.user.id) return;
+      // "X pinned a message" and the like: no text, but a reference to a message, which would read as a reply to it
+      if (message.system) return;
 
       let text = message.content.trim();
       const isMentioned = client.user && (
@@ -542,6 +547,10 @@ export class DiscordAdapter implements ChannelAdapter {
         return;
       }
 
+      // The slash alone only let it through as a possible command: "/tmp/app.log looks wrong" is chatter, and
+      // "/play" is meant for another bot
+      if (!isDM && !isMentioned && !isReplyToBot && !isReplyToWebhook && !matchedTrigger) return;
+
       if (this.messageHandler) {
         try {
           await this.messageHandler(inbound);
@@ -602,7 +611,7 @@ export class DiscordAdapter implements ChannelAdapter {
       let matchedHandler: ((ctx: any) => Promise<void>) | undefined;
       for (const [prefix, handler] of this.callbackHandlers) {
         // Callback data is "<prefix>:<args>"; a bare prefix match would also catch AI-suggested buttons like "switch"
-        if (customId === prefix || customId.startsWith(`${prefix}:`)) {
+        if (customId.startsWith(`${prefix}:`)) {
           matchedHandler = handler;
           break;
         }
@@ -702,7 +711,7 @@ export class DiscordAdapter implements ChannelAdapter {
       };
     }) ?? [];
 
-    const components = msg.buttons?.length ? [choiceRow(msg.buttons)] : undefined;
+    const components = msg.buttons?.length ? choiceRows(msg.buttons) : undefined;
     const retry = msg.transient ? "never" : msg.important ? "long" : "short";
     const channel = await this.fetchChannel(msg.chatId, retry);
 
@@ -729,7 +738,9 @@ export class DiscordAdapter implements ChannelAdapter {
         this.outboundCallback?.(msg.chatId, chunk, lastMsg.id);
       }
     }
-    if (msg.important && ids.length === 0) throw new Error("Discord did not take the message");
+    // A status message may get lost. Anything else must not look sent when it was not: the agent would tell the
+    // user about a file or a message that never arrived.
+    if (!msg.transient && chunks.length > 0 && ids.length === 0) throw new Error("Discord did not take the message");
     return { primary: lastMsg?.id ?? "", ids };
   }
 
@@ -820,7 +831,7 @@ export class DiscordAdapter implements ChannelAdapter {
     const msg = await (channel as any).messages.fetch(messageId);
     // A status message stays one message: a table grows when it becomes a list, and each edit would post the rest anew
     const chunks = opts?.transient ? prepareDiscordText(text).slice(-1) : prepareDiscordText(text);
-    const components = buttons?.length ? [choiceRow(buttons)] : undefined;
+    const components = buttons?.length ? choiceRows(buttons) : undefined;
     for (let i = 0; i < chunks.length; i++) {
       const payload: any = { content: chunks[i] };
       if (components && i === chunks.length - 1) payload.components = components;

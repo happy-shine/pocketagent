@@ -1,5 +1,5 @@
 import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, realpathSync, statSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
-import { basename, dirname, join, resolve, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import type { Logger } from "pino";
 import { syncSourceSnapshot } from "../source/snapshot.js";
 import { ApiServer, type ApiSessionBinding, type CronApiResult, type JobApiResult } from "../api/server.js";
@@ -71,6 +71,12 @@ export interface WorkspaceFileInfo {
 
 // Quiet time after the config file changed before it is read: editors write it in several steps
 const CONFIG_SETTLE_MS = 300;
+
+/** Whether `target` lies below `root`, both resolved. Compared by path parts, so it holds for Windows paths too. */
+function isBelow(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
 
 function getDirectoryStats(dirPath: string, maxFiles = 1000): { fileCount: number; sizeBytes: number; latestMtime: number } {
   let fileCount = 0;
@@ -552,7 +558,9 @@ export class Gateway {
     for (const bot of this.bots.values()) {
       const res = bot.approvePairing(code);
       if (res) {
-        syncPairingToConfig(this.configPath, bot.name, res.senderId, res.chatId);
+        // Apply the new entry now rather than when the file watcher notices it: until then /api/config still
+        // returns the old allow-list, and a dashboard save built on that copy would take the user out again
+        if (syncPairingToConfig(this.configPath, bot.name, res.senderId, res.chatId)) await this.reloadConfig();
         return { ok: true, senderId: res.senderId, botName: bot.name };
       }
     }
@@ -773,11 +781,11 @@ export class Gateway {
   getWorkspaceFiles(workspacePath: string, subDir = ""): WorkspaceFileInfo[] {
     const workspacesRoot = resolve(join(this.dataDir, "workspaces"));
     const resolvedWs = resolve(workspacePath);
-    if (!resolvedWs.startsWith(workspacesRoot + "/") && resolvedWs !== workspacesRoot) {
+    if (!isBelow(workspacesRoot, resolvedWs) && resolvedWs !== workspacesRoot) {
       throw new Error("Access denied: path is outside workspaces directory");
     }
     const targetDir = resolve(join(resolvedWs, subDir));
-    if (targetDir !== resolvedWs && !targetDir.startsWith(resolvedWs + "/")) {
+    if (targetDir !== resolvedWs && !isBelow(resolvedWs, targetDir)) {
       throw new Error("Access denied: path traversal detected");
     }
     if (!existsSync(targetDir)) {
@@ -814,11 +822,11 @@ export class Gateway {
   readWorkspaceFile(workspacePath: string, filePath: string): { content: string; size: number; mtime: number } {
     const workspacesRoot = resolve(join(this.dataDir, "workspaces"));
     const resolvedWs = resolve(workspacePath);
-    if (!resolvedWs.startsWith(workspacesRoot + "/")) {
+    if (!isBelow(workspacesRoot, resolvedWs)) {
       throw new Error("Access denied: path is outside workspaces directory");
     }
     const full = resolve(join(resolvedWs, filePath));
-    if (!full.startsWith(resolvedWs + "/")) {
+    if (!isBelow(resolvedWs, full)) {
       throw new Error("Access denied: path traversal detected");
     }
     if (!existsSync(full) || !statSync(full).isFile()) {
@@ -842,11 +850,11 @@ export class Gateway {
   deleteWorkspace(workspacePath: string): boolean {
     const workspacesRoot = resolve(join(this.dataDir, "workspaces"));
     const resolvedWs = resolve(workspacePath);
-    if (!resolvedWs.startsWith(workspacesRoot + "/")) {
-      throw new Error("Access denied: cannot delete outside workspaces directory");
-    }
     if (resolvedWs === workspacesRoot) {
       throw new Error("Access denied: cannot delete root workspaces directory");
+    }
+    if (!isBelow(workspacesRoot, resolvedWs)) {
+      throw new Error("Access denied: cannot delete outside workspaces directory");
     }
     if (!existsSync(resolvedWs)) {
       return false;

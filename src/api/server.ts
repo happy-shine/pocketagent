@@ -10,10 +10,10 @@ import type { EngineManager } from "../engines/manager.js";
 import { SkillRegistry } from "../skills/index.js";
 import { parseConversationId } from "../sessions/conversation.js";
 import { formatTelegramReply } from "../channels/telegram/rich.js";
-import { getDashboardHtml } from "./dashboard-html.js";
+import { getDashboardCsp, getDashboardHtml } from "./dashboard-html.js";
 import { DEFAULT_SEND_LIMITS, SendLimiter, type SendLimits } from "./send-limiter.js";
+import { MemoryError, MemoryWriter } from "../memory/writer.js";
 import {
-  deleteMemoryFile,
   listMemoryFiles,
   memoryDirFor,
   readIndex,
@@ -222,7 +222,12 @@ export class ApiServer {
 
     try {
       if (isPage) {
-        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": getDashboardCsp(),
+          "X-Content-Type-Options": "nosniff",
+          "Referrer-Policy": "no-referrer",
+        });
         if (req.method === "HEAD") {
           res.end();
         } else {
@@ -531,25 +536,27 @@ export class ApiServer {
     req: IncomingMessage,
     params: Map<string, string>,
     endpoint: string,
-  ): { ok: true; botId?: string; chatId?: string; session?: ApiSessionBinding & { id: string } } | { ok: false } {
+  ): { ok: true; botId?: string; chatId?: string; threadId?: string; session?: ApiSessionBinding & { id: string } } | { ok: false } {
     const header = req.headers["x-pocketagent-session"];
     const sessionId = (Array.isArray(header) ? header[0] : header)?.trim();
     const botId = params.get("bot_id") || undefined;
     const chatId = params.get("chat_id") || undefined;
+    // The dashboard and scheduled tasks name a forum topic by its conversation id, "<chat>:<topic>"
+    const named = chatId ? parseConversationId(chatId) : {};
     if (!sessionId) {
       this.log.warn({ endpoint, botId, chatId }, "Request without X-PocketAgent-Session header; using its bot_id/chat_id");
-      return { ok: true, botId, chatId };
+      return { ok: true, botId, ...named };
     }
     const bound = this.config.resolveSession?.(sessionId);
     if (!bound) {
       this.log.warn({ endpoint, sessionId, botId, chatId }, "Unknown X-PocketAgent-Session; using the request's bot_id/chat_id");
-      return { ok: true, botId, chatId };
+      return { ok: true, botId, ...named };
     }
     if ((botId && botId !== bound.botId) || (chatId && chatId !== bound.chatId)) {
       this.log.warn({ endpoint, sessionId, botId, chatId, boundBotId: bound.botId, boundChatId: bound.chatId }, "Refused a send outside the caller's chat");
       return { ok: false };
     }
-    return { ok: true, botId: bound.botId, chatId: bound.chatId, session: { ...bound, id: sessionId } };
+    return { ok: true, botId: bound.botId, chatId: bound.chatId, threadId: bound.threadId, session: { ...bound, id: sessionId } };
   }
 
   private channelFor(botId: string | undefined, channelType?: string): ChannelAdapter | undefined {
@@ -593,7 +600,7 @@ export class ApiServer {
     const photoExts = ["jpg", "jpeg", "png", "gif", "webp"];
 
     // Telegram shows the caption on the photo/document itself; Discord only displays message content
-    await inThread(channel, chatId, target.session?.threadId, () => channel.send({
+    await inThread(channel, chatId, target.threadId, () => channel.send({
       chatId,
       text: channel.type === "telegram" ? "" : caption ?? "",
       attachments: [{
@@ -619,7 +626,7 @@ export class ApiServer {
       send(403, { ok: false, error: "This session can only send to its own chat; omit bot_id/chat_id or use this chat's" });
       return;
     }
-    const { chatId, botId, session } = target;
+    const { chatId, botId, session, threadId } = target;
     const text = params.get("text");
     const replyTo = params.get("reply_to")?.trim() || undefined;
 
@@ -646,7 +653,7 @@ export class ApiServer {
       Object.assign(message, formatTelegramReply(text, { rich: this.config.richMessages?.(botId!) ?? false }));
     }
     const deliver = async () => {
-      const ids = await inThread(channel, chatId, session?.threadId, async () =>
+      const ids = await inThread(channel, chatId, threadId, async () =>
         channel.sendMessages ? channel.sendMessages(message) : [await channel.send(message)]);
       const filtered = ids.filter(Boolean);
       if (filtered.length > 0 && botId && this.config.onMessageSent) {
@@ -788,7 +795,10 @@ export class ApiServer {
       if (content === null) send(404, { ok: false, error: `No memory file "${file}"` });
       else send(200, { ok: true, scope, file, content });
     } else if (req.method === "DELETE") {
-      if (!deleteMemoryFile(dir, file)) {
+      try {
+        new MemoryWriter(root).delete(scope, { botId, chatId: chatId || undefined, channelType }, file, "user_request");
+      } catch (err) {
+        if (!(err instanceof MemoryError)) throw err;
         send(404, { ok: false, error: `No memory file "${file}"` });
         return;
       }

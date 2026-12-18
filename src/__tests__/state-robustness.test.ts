@@ -7,12 +7,13 @@ import pino from "pino";
 import { JobManager } from "../jobs/manager.js";
 import { JobStore } from "../jobs/store.js";
 import { applyMemoryOps } from "../memory/auto.js";
-import { redactSecrets } from "../memory/store.js";
-import { MemoryWriter } from "../memory/writer.js";
+import { MAX_INDEX_BYTES, MEMORY_INDEX, readIndex, redactSecrets } from "../memory/store.js";
+import { MemoryWriter, parseMemoryMeta } from "../memory/writer.js";
 import { Scheduler } from "../scheduler/scheduler.js";
 import { parseDateTime, parseScheduleInput } from "../scheduler/schedule.js";
 import { CronStore } from "../scheduler/store.js";
 import { SessionManager } from "../sessions/manager.js";
+import { MessageStore } from "../sessions/message-store.js";
 import { SessionStore } from "../sessions/store.js";
 import { SkillRegistry } from "../skills/registry.js";
 
@@ -211,5 +212,88 @@ describe("memory upkeep", () => {
   it("redacts a Telegram token that ends in a dash", () => {
     const token = `1234567890:AA${"x".repeat(32)}-`;
     expect(redactSecrets(`token ${token} end`).text).not.toContain("xxxxxxxx");
+  });
+});
+
+describe("state fixes from the full review", () => {
+  it("moves aside a session file with the wrong shape instead of failing on it", () => {
+    const base = join(dir, "s");
+    mkdirSync(join(base, "c"), { recursive: true });
+    writeFileSync(join(base, "c", "state.json"), '{"note": "precious", "sessions": {}}');
+    const manager = new SessionManager(new SessionStore(base));
+    manager.loadAll();
+    expect(manager.createNew("c", "claude", undefined, undefined, undefined, { channelType: "telegram" }).sessionNum).toBe(1);
+    const kept = readdirSync(join(base, "c")).find((f) => f.includes(".corrupt-"));
+    expect(readFileSync(join(base, "c", kept!), "utf-8")).toContain("precious");
+  });
+
+  it("keeps a topic's own messages in view in a busy group, and chat ids inside the messages folder", () => {
+    const store = new MessageStore(dir);
+    const msg = (id: number, threadId?: string) => ({ id: String(id), ts: id, sender: "u", senderId: "1", text: `m${id}`, threadId });
+    for (let i = 1; i <= 5; i++) store.append("g", msg(i, "7"));
+    for (let i = 6; i <= 300; i++) store.append("g", msg(i, "8"));
+    expect(store.getRecent("g", 100, { threadId: "7" }).map((m) => m.text)).toEqual(["m1", "m2", "m3", "m4", "m5"]);
+    expect(store.getRecent("g", 3, { threadId: "8" }).map((m) => m.text)).toEqual(["m298", "m299", "m300"]);
+
+    writeFileSync(join(dir, "secret.jsonl"), JSON.stringify(msg(1)) + "\n");
+    expect(store.getRecent("../secret")).toEqual([]);
+    store.append("../../escaped", msg(2));
+    expect(existsSync(join(dir, "..", "escaped.jsonl"))).toBe(false);
+    expect(readdirSync(join(dir, "messages")).every((f) => /^[A-Za-z0-9_-]+\.jsonl$/.test(f))).toBe(true);
+  });
+
+  it("recalls a Latin alias only as a word of its own, and reads fields that carry a comment", () => {
+    const store = new MemoryWriter(join(dir, "memory"));
+    const ref = { botId: "b", chatId: "c", channelType: "telegram" };
+    const file = "---\nname: ai-notes\ndescription: d\nmetadata:\n  type: project # user | feedback | project | reference\n  aliases: [ai, 模型]  # words that recall this\n---\nbody\n";
+    expect(parseMemoryMeta(file)).toMatchObject({ type: "project", aliases: ["ai", "模型"] });
+    applyMemoryOps(store, ref, [{ action: "write", file: "ai-notes.md", content: file }]);
+    const hit = (text: string) => store.matchAliases(text, [["chat", ref]]).length;
+    expect(hit("she said it again, he paid")).toBe(0);
+    expect(hit("What about AI?")).toBe(1);
+    expect(hit("换个模型试试")).toBe(1);
+  });
+
+  it("redacts a secret that lies across the point where a long index is cut", () => {
+    const mdir = join(dir, "m");
+    mkdirSync(mdir);
+    const token = "123456789:" + "A".repeat(35);
+    const lead = "- [a](a.md) — " + "x".repeat(MAX_INDEX_BYTES - 40) + " ";
+    writeFileSync(join(mdir, MEMORY_INDEX), lead + token + "\n");
+    expect(redactSecrets(token).found).toBe(1);
+    expect(readIndex(mdir).text).not.toMatch(/123456789:A/);
+  });
+
+  it("reads a time without an offset in the task's timezone, never the machine's", () => {
+    expect(parseDateTime("2026-10-04T09:00:00.000", "Asia/Shanghai")).toBe(Date.UTC(2026, 9, 4, 1));
+    expect(parseDateTime("2026-10-04T09:00:00.000Z", "Asia/Shanghai")).toBe(Date.UTC(2026, 9, 4, 9));
+    expect(parseDateTime("2026-10-04T09:00+08:00", "UTC")).toBe(Date.UTC(2026, 9, 4, 1));
+    expect(parseDateTime("October 4, 2026 09:00", "Asia/Shanghai")).toBeNaN();
+  });
+
+  const settings = { enabled: true, timezone: "UTC", maxConcurrent: 1, maxJobsPerChat: 20, minIntervalMs: 60_000, defaultTimeoutMs: 60_000, maxTimeoutMs: 60_000, catchUpGraceMs: 600_000, maxConsecutiveErrors: 5, autoPauseAfterErrors: 5 };
+  const scheduler = () => new Scheduler({ store: new CronStore(join(dir, "cron")), log, getSettings: () => settings as any, execute: async () => ({ status: "ok" }) } as any);
+  const daily = { botId: "b", chatId: "c", channelType: "telegram", isGroup: false, prompt: "p", schedule: { kind: "cron", expr: "0 9 * * *", tz: "UTC" }, createdBy: { via: "command" } } as any;
+
+  it("refuses a run timeout that a timer cannot hold", () => {
+    const s = scheduler();
+    expect(s.create({ ...daily, timeoutMs: 30 * 24 * 3_600_000 }).error).toMatch(/at most 24 hours/);
+    expect(s.create({ ...daily, timeoutMs: 60_000 }).job?.timeoutMs).toBe(60_000);
+  });
+
+  it("loads the other tasks when one stored schedule cannot be read, and pauses that one", () => {
+    const first = scheduler();
+    const bad = first.create(daily).job!;
+    const good = first.create({ ...daily, prompt: "q" }).job!;
+    const path = join(dir, "cron", "jobs.json");
+    const stored = JSON.parse(readFileSync(path, "utf-8"));
+    for (const j of stored.jobs ?? stored) {
+      delete j.state.nextRunAt;
+      if (j.id === bad.id) j.schedule.expr = "not a schedule";
+    }
+    writeFileSync(path, JSON.stringify(stored));
+    const second = scheduler();
+    expect(second.get(bad.id)).toMatchObject({ enabled: false, state: { pausedReason: expect.stringMatching(/Invalid schedule/) } });
+    expect(second.get(good.id)?.state.nextRunAt).toBeGreaterThan(0);
   });
 });

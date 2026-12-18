@@ -64,6 +64,15 @@ describe("send-message API", () => {
       expect(channels.tg.send).toHaveBeenCalledWith(expect.objectContaining({ chatId: "42", parseMode: "HTML" }));
     });
 
+    it("posts into the forum topic when a caller without a session names the conversation, as the dashboard does", async () => {
+      const inThread = vi.fn((_chat: string, _thread: string, run: () => unknown) => run());
+      (channels.tg as any).inThread = inThread;
+      const res = await post("/api/send-message", { bot_id: "tg", chat_id: "-100123:7", text: "hello" });
+      expect(res.status).toBe(200);
+      expect(inThread).toHaveBeenCalledWith("-100123", "7", expect.any(Function));
+      expect(channels.tg.send).toHaveBeenCalledWith(expect.objectContaining({ chatId: "-100123" }));
+    });
+
     it("accepts the session's own bot_id and chat_id", async () => {
       const res = await post("/api/send-message", { bot_id: "tg", chat_id: "42", text: "hello" }, "sess-tg");
       expect(res.status).toBe(200);

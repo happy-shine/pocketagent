@@ -119,7 +119,8 @@ async function startForeground(opts: { config?: string }): Promise<void> {
     serializers: { err: serializeError, error: serializeError },
     transport:
       config.gateway.logFormat === "pretty"
-        ? { target: "pino-pretty", options: { colorize: true } }
+        // The daemon's output goes to gateway.log, where colour codes would only be noise
+        ? { target: "pino-pretty", options: { colorize: Boolean(process.stdout.isTTY) } }
         : undefined,
   });
 
@@ -176,9 +177,12 @@ async function startForeground(opts: { config?: string }): Promise<void> {
     console.error(`Could not start the gateway: ${err instanceof Error ? err.message : String(err)}`);
     await shutdown(1, 3000);
   }
-  if (process.send) {
-    process.send({ type: "ready" });
-    process.disconnect?.();
+  // `pa start` may have stopped waiting (or been closed) by now; telling it then would throw and end the gateway
+  if (process.send && process.connected) {
+    try {
+      process.send({ type: "ready" }, () => {});
+      process.disconnect?.();
+    } catch {}
   }
 }
 
@@ -225,14 +229,16 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
       if (!settled) {
         settled = true;
         child.unref();
-        console.log(`PocketAgent daemon started in background (PID: ${child.pid})`);
+        // An open channel would keep this command waiting for as long as the daemon takes to connect its bots
+        if (child.connected) child.disconnect();
+        console.log(`PocketAgent daemon is still starting in the background (PID: ${child.pid})`);
         console.log(`Logs: ${outLog}`);
         resolve();
       }
     }, 10000);
 
     child.on("message", (msg: { type?: string }) => {
-      if (msg?.type === "ready") {
+      if (msg?.type === "ready" && !settled) {
         settled = true;
         clearTimeout(timer);
         child.unref();
@@ -579,13 +585,17 @@ program
       console.log(`  Note: Gateway is not currently running. Start it with 'pa start' to access the dashboard.`);
     }
 
-    try {
-      const openCmd = process.platform === "darwin" ? "open" : process.platform === "win32" ? "start" : "xdg-open";
-      spawn(openCmd, [url], { detached: true, stdio: "ignore" }).unref();
-      console.log(`  Opened in default browser.`);
-    } catch {
-      console.log(`  Open ${url} in your browser.`);
-    }
+    // `start` is part of cmd.exe rather than a program; its first quoted argument is a window title
+    const [openCmd, openArgs]: [string, string[]] = process.platform === "darwin"
+      ? ["open", [url]]
+      : process.platform === "win32"
+        ? ["cmd", ["/c", "start", "", url]]
+        : ["xdg-open", [url]];
+    const opener = spawn(openCmd, openArgs, { detached: true, stdio: "ignore" });
+    // A missing opener (a server without a desktop) is reported as an event, which would otherwise end the command
+    opener.on("error", () => console.log(`  Open ${url} in your browser.`));
+    opener.on("spawn", () => console.log(`  Opened in default browser.`));
+    opener.unref();
   });
 
 program.parse();

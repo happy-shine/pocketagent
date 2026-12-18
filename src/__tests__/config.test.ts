@@ -70,6 +70,17 @@ channels:
     expect(bots[0].dmPolicy).toBe("open");
   });
 
+  it("accepts the old `engine: { type, ... }` block", () => {
+    const config = parseConfig("engine:\n  type: codex\n  maxProcesses: 3\n  codex:\n    model: gpt-5\n");
+    expect(config.engines.default).toBe("codex");
+    expect(config.engines.maxProcesses).toBe(3);
+    expect(config.engines.codex.model).toBe("gpt-5");
+    expect(config.engine).toBeUndefined();
+    // A plain engine name still passes through, and anything else is still refused
+    expect(parseConfig("engine: grok\n").engine).toBe("grok");
+    expect(() => parseConfig("engine: gpt\n")).toThrow();
+  });
+
   it("handles clean configs without any model fields", () => {
     const yaml = `
 gateway:

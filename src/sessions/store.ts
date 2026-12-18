@@ -12,7 +12,17 @@ export class SessionStore {
   }
 
   load(chatId: string): ChatSessionState | null {
-    return readJsonFile<ChatSessionState>(this.pathFor(chatId)) ?? null;
+    const path = this.pathFor(chatId);
+    const state = readJsonFile<ChatSessionState>(path);
+    if (!state) return null;
+    // Valid JSON of another shape (a hand edit, another version) would stop every chat of the bot from loading
+    if (typeof state !== "object" || !Array.isArray(state.sessions)) {
+      const kept = `${path}.corrupt-${Date.now()}`;
+      renameSync(path, kept);
+      console.error(`${path} does not hold sessions. Kept it as ${kept} and starting without it.`);
+      return null;
+    }
+    return state;
   }
 
   save(state: ChatSessionState): void {

@@ -416,15 +416,28 @@ export class CodexEngineAdapter implements EngineAdapter {
     handleProcessErrors(proc, this.log, session.sessionId);
 
     let processError: string | undefined;
+    // "exit" rather than "close": a command Codex left running may hold the pipes open long after it is gone
     const closed = new Promise<number | null>((resolve) => {
-      proc.once("error", (err) => { processError = err.message; });
-      proc.once("close", resolve);
+      proc.once("error", (err) => {
+        processError = err.message;
+        // A process that never started emits no "exit"
+        if (proc.pid === undefined) resolve(null);
+      });
+      proc.once("exit", resolve);
     });
     const stderr = collectStderr(proc);
     proc.stdin?.on("error", (err) => { processError ??= err.message; });
     proc.stdin?.end(spawnCmd.stdin);
 
-    const lines = new LineReader(proc.stdout).lines();
+    if (!proc.stdout) {
+      const message = `Could not start Codex${processError ? `: ${processError}` : ""}`;
+      yield { type: "error", message };
+      yield { type: "result", result: message, isError: true };
+      return "ok";
+    }
+    const reader = new LineReader(proc.stdout);
+    proc.once("exit", () => setTimeout(() => reader.end(), 1000).unref());
+    const lines = reader.lines();
     const resumed = Boolean(session.codexSessionId);
     let answered = false;
     let resumeError = false;

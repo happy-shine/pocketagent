@@ -151,10 +151,15 @@ export function registerHandlers(
     });
 
     const prefix = data.split(":")[0];
-    const systemHandler = adapterCallbackHandlers?.get(prefix) ?? callbackHandlers.get(prefix);
+    // The bot's own menus always send "<menu>:<value>"; a bare "model" is a reply button with that label
+    const systemHandler = data.includes(":") ? adapterCallbackHandlers?.get(prefix) ?? callbackHandlers.get(prefix) : undefined;
     if (systemHandler) {
       await answer();
-      await systemHandler(ctx);
+      // Not awaited: updates are handled one at a time, and a slow menu (model discovery, a rate-limited edit)
+      // would hold up every chat of the bot, /stop included
+      systemHandler(ctx).catch((err: unknown) => {
+        log.error({ error: err instanceof Error ? err.message : String(err) }, "Menu button handler failed");
+      });
       return;
     }
 
@@ -169,14 +174,17 @@ export function registerHandlers(
       data = picked.text;
     }
 
+    const removeButtons = () => ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
     try {
-      if (orig && "text" in orig) {
+      if (orig && "text" in orig && orig.text) {
+        // With its entities, or the reply would lose its formatting (code, links, bold)
         await ctx.editMessageText(orig.text + `\n\n→ ${data}`, {
+          entities: orig.entities,
           reply_markup: { inline_keyboard: [] },
-        });
+        }).catch(removeButtons); // a reply close to the length limit has no room for the choice
       } else if (orig) {
         // A rich message has no text to add the choice to
-        await ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+        await removeButtons();
       }
     } catch {}
 
@@ -325,6 +333,17 @@ export function registerHandlers(
   });
 }
 
+/**
+ * The message a message answers. In a forum topic Telegram fills `reply_to_message` of every message that answers
+ * nothing with the service message that opened the topic; that is not a reply.
+ */
+function repliedMessage<T extends { reply_to_message?: { forum_topic_created?: unknown } }>(
+  msg: T | undefined,
+): T["reply_to_message"] | undefined {
+  const reply = msg?.reply_to_message;
+  return reply?.forum_topic_created ? undefined : reply;
+}
+
 export function checkGroupMention(
   ctx: Context,
   _msg: InboundMessage,
@@ -332,7 +351,7 @@ export function checkGroupMention(
   triggerWords?: string[],
 ): string | null {
   const botUsername = ctx.me?.username;
-  const isReplyToBot = ctx.message?.reply_to_message?.from?.id === ctx.me?.id;
+  const isReplyToBot = repliedMessage(ctx.message)?.from?.id === ctx.me?.id;
   // Not @mybot2 when the bot is @mybot
   const mention = new RegExp(`@${botUsername}(?!\\w)`, "gi");
   const isMentioned = Boolean(botUsername) && mention.test(text);
@@ -399,7 +418,7 @@ export function contextToInbound(ctx: Context): InboundMessage | null {
   const senderId = String(msg.from?.id ?? "unknown");
   const senderName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(" ") || "Unknown";
 
-  const reply = msg.reply_to_message;
+  const reply = repliedMessage(msg);
   let replyText: string | undefined;
   let replySenderName: string | undefined;
   let replyIsQuote = false;

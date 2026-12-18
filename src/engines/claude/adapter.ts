@@ -205,9 +205,12 @@ export class ClaudeEngineAdapter implements EngineAdapter {
       workspaceDir: sessionDir,
       settings,
       stderr: collectStderr(proc),
-      output: new LineReader(proc.stdout, () => {
-        this.log.debug({ sessionId: session.sessionId }, "Claude wrote something between turns");
-      }),
+      // A process that could not be started (say, no file descriptors left) has no pipes
+      output: proc.stdout
+        ? new LineReader(proc.stdout, () => {
+            this.log.debug({ sessionId: session.sessionId }, "Claude wrote something between turns");
+          })
+        : undefined,
     };
 
     handleProcessErrors(proc, this.log, session.sessionId, () => {
@@ -368,6 +371,10 @@ export class ClaudeEngineAdapter implements EngineAdapter {
         } else if (current.type === "content_block_delta" && currentDelta?.type === "text_delta" && typeof currentDelta.text === "string") {
           hasStreamedDeltas = true;
           yield blocks.text(currentDelta.text);
+        } else if (current.type === "assistant" && current.message && current.parent_tool_use_id) {
+          // A subagent's message: written for the main agent, and its usage is that of the subagent's own context
+          hasStreamedDeltas = false;
+          hasStreamedTool = false;
         } else if (current.type === "assistant" && current.message) {
           answered = true;
           const msgUsage = (current.message as any).usage as Record<string, unknown> | undefined;

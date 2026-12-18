@@ -12,11 +12,27 @@ export function escapeHtml(str: unknown): string {
 }
 
 export function mdInline(text: string): string {
-  return escapeHtml(text)
-    .replace(/`([^`]+)`/g, "<code>$1</code>")
-    .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
-    .replace(/(^|[\s(])(https?:\/\/[^\s<)]+)/g, '$1<a href="$2" target="_blank" rel="noopener noreferrer">$2</a>');
+  const link = (href: string, label: string) => '<a href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer">' + label + "</a>";
+  // One pass over the raw text. What a rule writes is never scanned by another rule, so a URL cannot be
+  // matched a second time inside the tag an earlier rule wrote for it.
+  const render = (src: string, links: boolean): string => {
+    const re = /`([^`]+)`|\*\*([^*]+)\*\*|\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)|(?<![^\s(])(https?:\/\/[^\s<)]+)/g;
+    let out = "";
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src))) {
+      const isLink = m[4] !== undefined || m[5] !== undefined;
+      if (isLink && !links) continue;
+      out += escapeHtml(src.slice(last, m.index));
+      if (m[1] !== undefined) out += "<code>" + escapeHtml(m[1]) + "</code>";
+      else if (m[2] !== undefined) out += "<strong>" + render(m[2], links) + "</strong>";
+      else if (m[4] !== undefined) out += link(m[4], render(m[3], false));
+      else out += link(m[5], escapeHtml(m[5]));
+      last = m.index + m[0].length;
+    }
+    return out + escapeHtml(src.slice(last));
+  };
+  return render(String(text === undefined || text === null ? "" : text), true);
 }
 
 // Minimal Markdown renderer. Input is escaped first, so only the tags below are produced.
@@ -102,7 +118,8 @@ export function renderMarkdown(src: string): string {
     if (listItems && /^\s+/.test(line)) {
       // Indented continuation of the previous list item
       const last = listItems.length - 1;
-      listItems[last] = listItems[last].replace(/<\/span><\/div>$/, "<br>" + mdInline(trimmed) + "</span></div>");
+      const more = "<br>" + mdInline(trimmed) + "</span></div>";
+      listItems[last] = listItems[last].replace(/<\/span><\/div>$/, () => more);
       continue;
     }
     flushList();
@@ -121,7 +138,9 @@ export function renderTgHtml(src: string): string {
     .replace(/&lt;(tg-spoiler|span class=&quot;tg-spoiler&quot;)&gt;/gi, '<span class="spoiler">')
     .replace(/&lt;\/(tg-spoiler|span)&gt;/gi, "</span>")
     .replace(/&lt;a href=&quot;(https?:\/\/.*?)&quot;&gt;/gi, '<a href="$1" target="_blank" rel="noopener noreferrer">')
-    .replace(/&lt;\/a&gt;/gi, "</a>");
+    .replace(/&lt;\/a&gt;/gi, "</a>")
+    // Telegram text already carries entities (&lt; &amp; ...); escaping it again would show them literally
+    .replace(/&amp;(amp|lt|gt|quot|#\d+);/g, "&$1;");
   return '<div class="tg">' + h + "</div>";
 }
 

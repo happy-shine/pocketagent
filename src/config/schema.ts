@@ -240,7 +240,9 @@ export const configSchema = z.preprocess((input) => {
     engines.claude = claudeObj;
   }
 
-  return { ...raw, engines };
+  // The old `engine: { type, ... }` block has been folded into `engines` above; what is left must be an engine name
+  const { engine: _oldEngineBlock, ...rest } = raw;
+  return { ...(oldEngine ? rest : raw), engines };
 }, z.object({
   defaultEngine: EngineTypeSchema.optional(),
   engine: EngineTypeSchema.optional(),

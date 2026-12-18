@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { dashboardClient } from "./dashboard/client.js";
 import { describeCron, escapeHtml, mdInline, renderMarkdown, renderRich, renderTgHtml, splitReply } from "./dashboard/lib.js";
 import { DASHBOARD_CSS } from "./dashboard/styles.js";
@@ -53,6 +54,16 @@ const CHANNEL_ICONS =
   '<symbol id="c-dc" viewBox="0 0 24 24"><rect width="24" height="24" rx="7" fill="#5865F2"/><path d="M17.2 7.4a13 13 0 0 0-3.2-1l-.4.8a12 12 0 0 0-3.3 0l-.4-.8a13 13 0 0 0-3.2 1C4.9 10.4 4.4 13.3 4.6 16.1a13 13 0 0 0 3.9 2l.8-1.3a8 8 0 0 1-1.3-.6l.3-.2a9.3 9.3 0 0 0 7.9 0l.3.2a8 8 0 0 1-1.3.6l.8 1.3a13 13 0 0 0 3.9-2c.3-3.3-.5-6.1-2.4-8.7z" fill="#fff"/><ellipse cx="9.6" cy="12.9" rx="1.35" ry="1.5" fill="#5865F2"/><ellipse cx="14.4" cy="12.9" rx="1.35" ry="1.5" fill="#5865F2"/></symbol>';
 
 let cached: string | undefined;
+let cachedPolicy = "";
+
+/**
+ * Content-Security-Policy for the dashboard. Only the page's own script may run (it is named by its hash), so
+ * text from a chat or a file that gets past the escaping still cannot run code or load anything from elsewhere.
+ */
+export function getDashboardCsp(): string {
+  getDashboardHtml();
+  return cachedPolicy;
+}
 
 /**
  * The dashboard is one self-contained page: styles, an icon sprite, and a script built from the functions in
@@ -74,6 +85,7 @@ export function getDashboardHtml(): string {
     .join("\n")
     // A literal closing script tag inside the code would end the element early
     .replace(/<\/script/gi, "<\\/script");
+  const scriptBody = `\n${script}\n`;
   cached = `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -88,10 +100,18 @@ export function getDashboardHtml(): string {
 ${sprite}
 <div id="root"></div>
 <noscript>PocketAgent Dashboard needs JavaScript.</noscript>
-<script>
-${script}
-</script>
+<script>${scriptBody}</script>
 </body>
 </html>`;
+  cachedPolicy = [
+    "default-src 'none'",
+    `script-src 'sha256-${createHash("sha256").update(scriptBody).digest("base64")}'`,
+    "style-src 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "base-uri 'none'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+  ].join("; ");
   return cached;
 }

@@ -44,9 +44,8 @@ import { decideFollowUp, formatMessageIds, formatSteerText, type SteerMailbox } 
 import { listMemoryFiles, loadMemorySnapshot, type MemoryStoreSnapshot } from "../memory/store.js";
 import { MemoryWriter } from "../memory/writer.js";
 import { MemoryAutopilot, type SidePurpose } from "../memory/auto.js";
-import type { MemoryConfig } from "../config/schema.js";
+import { EngineTypeSchema, type MemoryConfig } from "../config/schema.js";
 
-const SESSIONS_PER_PAGE = 10;
 // Index lines /memory shows per store
 const MEMORY_LINES_SHOWN = 40;
 
@@ -533,7 +532,8 @@ export class BotInstance {
     // Engine picker callback
     on("engine", async (ctx) => {
       const data: string = ctx.data ?? ctx.callbackQuery?.data ?? "";
-      const engine = data.split(":")[1] as EngineType;
+      // A client can send any callback data, not only what the bot's buttons hold
+      const engine = EngineTypeSchema.safeParse(data.split(":")[1]).data;
       const chatId = pressedIn(ctx);
       if (!engine || !chatId) return;
 
@@ -2048,7 +2048,7 @@ export class BotInstance {
           this.log.error({ error: err, chatId: msg.chatId }, "Failed to fetch channel history");
         }
       } else if (this.messageStore) {
-        history = this.messageStore.getRecent(msg.chatId, 100);
+        history = this.messageStore.getRecent(msg.chatId, 100, { threadId: msg.threadId });
       }
       // A forum topic is a conversation of its own
       history = history.filter((m) => m.threadId === msg.threadId);

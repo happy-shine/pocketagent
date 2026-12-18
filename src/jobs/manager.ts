@@ -392,8 +392,16 @@ export class JobManager {
     rmSync(this.opts.store.exitCodePath(id), { force: true });
   }
 
+  /**
+   * Called from timers and from process exits, where an error would end the gateway as an uncaught exception: a
+   * full disk (a job's own log may have filled it) must not take every bot down. The state stays in memory.
+   */
   private persist(): void {
-    this.opts.store.save({ seqs: this.seqs, jobs: [...this.jobs.values()] });
+    try {
+      this.opts.store.save({ seqs: this.seqs, jobs: [...this.jobs.values()] });
+    } catch (err) {
+      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "Could not save the background jobs");
+    }
   }
 
   private newId(): string {

@@ -2,7 +2,7 @@ import { AsyncResource } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import type { Logger } from "pino";
 import { EngineTypeSchema } from "../config/schema.js";
-import { computeNextRun, systemTimezone, validateSchedule } from "./schedule.js";
+import { computeNextRun, isValidTimezone, systemTimezone, validateSchedule } from "./schedule.js";
 import type { CronStore } from "./store.js";
 import type {
   CronExecutionResult,
@@ -17,6 +17,12 @@ import type {
 
 const MAX_SLEEP_MS = 60_000;
 const BUSY_RETRY_MS = 5_000;
+const NOTICE_RETRY_MS = 60_000;
+// A notice that has not gone out after this many tries is dropped: the chat is gone, or the bot is out of it
+const NOTICE_MAX_TRIES = 30;
+// How soon a one-time task is tried again when its bot was not connected at its time
+const AT_RETRY_MS = 60_000;
+const RESTART_ERROR = "Interrupted by a gateway restart";
 const MAX_CONSECUTIVE_FAILURES = 3;
 // Longer timers overflow (setTimeout takes about 24.8 days at most) and would fire at once
 const MAX_RUN_TIMEOUT_MS = 24 * 60 * 60 * 1000;
@@ -47,6 +53,12 @@ export class Scheduler {
   private waitingRuns = new Map<string, number>();
   // One-shot jobs cut off by a gateway restart, to tell their chats about
   private interrupted: CronJob[] = [];
+  // Jobs that stay, whose run a gateway restart cut off
+  private cutOff: CronJob[] = [];
+  // Notices being sent right now, and when each task's notice was last tried
+  private notifying = new Set<string>();
+  private noticeTriedAt = new Map<string, number>();
+  private noticeTries = new Map<string, number>();
 
   constructor(private opts: SchedulerOptions) {
     this.log = opts.log.child({ module: "scheduler" });
@@ -69,6 +81,7 @@ export class Scheduler {
           }
         }
       }
+      if (job.state.runningSince !== undefined) this.cutOff.push(job);
       this.jobs.set(job.id, job);
     }
   }
@@ -76,8 +89,29 @@ export class Scheduler {
   start(): void {
     this.started = true;
     this.log.info({ jobs: this.jobs.size }, "Scheduler started");
-    if (this.interrupted.length > 0) this.persist();
+    // Not run again: half of it may be done, and its next slot comes anyway
+    for (const job of this.cutOff) {
+      const startedAt = job.state.runningSince!;
+      job.state.runningSince = undefined;
+      job.state.lastRunAt = startedAt;
+      job.state.lastStatus = "error";
+      job.state.lastError = RESTART_ERROR;
+      this.recordRun({
+        jobId: job.id,
+        runNum: job.state.runCount,
+        trigger: "schedule",
+        scheduledAt: startedAt,
+        startedAt,
+        finishedAt: Date.now(),
+        status: "error",
+        error: RESTART_ERROR,
+        transient: true,
+      });
+    }
+    if (this.interrupted.length > 0 || this.cutOff.length > 0) this.persist();
+    this.cutOff = [];
     for (const job of this.interrupted.splice(0)) {
+      this.deleteRuns(job.id);
       this.opts
         .notify?.(job, `Scheduled task "${job.name}" was cut off by a gateway restart and may not have finished. Schedule it again if you still need it.`)
         .catch((err) => this.log.warn({ error: err, jobId: job.id }, "Failed to send scheduler notification"));
@@ -96,9 +130,15 @@ export class Scheduler {
     this.kick();
   }
 
+  settings(): SchedulerSettings {
+    return this.opts.getSettings();
+  }
+
   /** Default timezone for cron expressions without `tz` and wall-clock `at` times. */
   timezone(): string {
-    return this.opts.getSettings().timezone || systemTimezone();
+    const tz = this.opts.getSettings().timezone;
+    // A name the system does not know ("Asia/Beijing") would fail every schedule and every time shown
+    return tz && isValidTimezone(tz) ? tz : systemTimezone();
   }
 
   list(filter: { botId?: string; chatId?: string } = {}): CronJob[] {
@@ -122,6 +162,9 @@ export class Scheduler {
   create(input: CronJobInput): { job?: CronJob; error?: string } {
     const settings = this.opts.getSettings();
     const now = Date.now();
+
+    // Otherwise the task is confirmed to the user and then never runs
+    if (!settings.enabled) return { error: "Scheduled tasks are turned off (scheduler.enabled: false in config.yaml)" };
 
     const prompt = input.prompt?.trim() ?? "";
     if (!prompt) return { error: "Missing prompt" };
@@ -191,6 +234,15 @@ export class Scheduler {
     if (patch.enabled && !job.enabled && schedule.kind === "at" && schedule.at <= now) {
       return { error: "its time has passed; set a new time first" };
     }
+    let nextRunAt: number | undefined;
+    if (patch.schedule || (patch.enabled && !job.enabled)) {
+      try {
+        nextRunAt = computeNextRun(schedule, now);
+      } catch (err) {
+        // A stored schedule edited by hand; a new one was checked above
+        return { error: `Invalid schedule: ${err instanceof Error ? err.message : String(err)}` };
+      }
+    }
 
     if (patch.name !== undefined) job.name = normalizeName(patch.name, patch.prompt ?? job.prompt);
     if (patch.prompt !== undefined) job.prompt = patch.prompt;
@@ -200,14 +252,15 @@ export class Scheduler {
     if ("timeoutMs" in patch) job.timeoutMs = patch.timeoutMs;
     if (patch.schedule) {
       job.schedule = patch.schedule;
-      job.state.nextRunAt = computeNextRun(job.schedule, now);
+      job.state.nextRunAt = nextRunAt;
     }
     if (patch.enabled !== undefined && patch.enabled !== job.enabled) {
       job.enabled = patch.enabled;
       if (job.enabled) {
         job.state.pausedReason = undefined;
+        job.state.pendingNotice = undefined;
         job.state.consecutiveFailures = 0;
-        job.state.nextRunAt = computeNextRun(job.schedule, now);
+        job.state.nextRunAt = nextRunAt;
       }
     }
     job.updatedAt = now;
@@ -220,7 +273,8 @@ export class Scheduler {
   remove(id: string): boolean {
     if (!this.jobs.delete(id)) return false;
     this.waitingRuns.delete(id);
-    this.opts.store.deleteRuns(id);
+    this.noticeTriedAt.delete(id);
+    this.deleteRuns(id);
     this.persist();
     this.log.info({ jobId: id }, "Scheduled task removed");
     this.kick();
@@ -241,40 +295,55 @@ export class Scheduler {
     this.timer = setTimeout(this.onTimer, 0);
   }
 
+  /** Runs on a timer, where an error would end the gateway as an uncaught exception. */
   private tick(): void {
     this.timer = undefined;
     if (!this.started) return;
 
-    const settings = this.opts.getSettings();
-    const now = Date.now();
     let waiting = false;
+    try {
+      const settings = this.opts.getSettings();
+      const now = Date.now();
 
-    if (settings.enabled) {
-      const due = [...this.jobs.values()]
-        .filter((j) => j.enabled && j.state.nextRunAt !== undefined && j.state.nextRunAt <= now)
-        .sort((a, b) => a.state.nextRunAt! - b.state.nextRunAt!);
+      if (settings.enabled) {
+        const due = [...this.jobs.values()]
+          .filter((j) => j.enabled && j.state.nextRunAt !== undefined && j.state.nextRunAt <= now)
+          .sort((a, b) => a.state.nextRunAt! - b.state.nextRunAt!);
 
-      for (const job of due) {
-        const scheduledAt = job.state.nextRunAt!;
-        if (this.running.has(job.id)) {
-          this.skip(job, scheduledAt, now, "Previous run was still in progress");
-        } else if (
-          job.schedule.kind === "cron" &&
-          now - scheduledAt > settings.catchUpGraceMs &&
-          this.waitingRuns.get(job.id) !== scheduledAt
-        ) {
-          // Never replay a backlog: run late only within the grace window, otherwise wait for the next slot
-          this.skip(job, scheduledAt, now, "Missed while the gateway was offline or asleep");
-        } else if (this.running.size >= settings.maxConcurrent) {
-          waiting = true;
-          this.waitingRuns.set(job.id, scheduledAt);
-        } else {
-          this.fire(job, "schedule", scheduledAt);
+        for (const job of due) {
+          const scheduledAt = job.state.nextRunAt!;
+          // One task's trouble must not keep the ones after it from running
+          try {
+            if (this.running.has(job.id)) {
+              this.skip(job, scheduledAt, now, "Previous run was still in progress");
+            } else if (
+              job.schedule.kind === "cron" &&
+              now - scheduledAt > settings.catchUpGraceMs &&
+              this.waitingRuns.get(job.id) !== scheduledAt
+            ) {
+              // Never replay a backlog: run late only within the grace window, otherwise wait for the next slot
+              this.skip(job, scheduledAt, now, "Missed while the gateway was offline or asleep");
+            } else if (this.running.size >= settings.maxConcurrent) {
+              waiting = true;
+              this.waitingRuns.set(job.id, scheduledAt);
+            } else {
+              this.fire(job, "schedule", scheduledAt);
+            }
+          } catch (err) {
+            this.log.error({ error: err instanceof Error ? err.message : String(err), jobId: job.id }, "Could not handle a due scheduled task");
+          }
         }
       }
-    }
 
-    this.arm(waiting);
+      for (const job of this.jobs.values()) {
+        if (job.state.pendingNotice && now - (this.noticeTriedAt.get(job.id) ?? 0) >= NOTICE_RETRY_MS) this.sendNotice(job);
+      }
+    } catch (err) {
+      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "Scheduler check failed");
+    } finally {
+      // Without the next timer no task would ever fire again
+      this.arm(waiting);
+    }
   }
 
   private arm(waiting: boolean): void {
@@ -291,8 +360,8 @@ export class Scheduler {
 
   private skip(job: CronJob, scheduledAt: number, now: number, reason: string): void {
     this.log.info({ jobId: job.id, scheduledAt, reason }, "Skipping scheduled task run");
-    job.state.nextRunAt = computeNextRun(job.schedule, now);
-    this.opts.store.appendRun({
+    job.state.nextRunAt = this.nextRun(job, now);
+    this.recordRun({
       jobId: job.id,
       runNum: job.state.runCount,
       trigger: "schedule",
@@ -308,10 +377,16 @@ export class Scheduler {
   private fire(job: CronJob, trigger: CronTrigger, scheduledAt: number): void {
     const startedAt = Date.now();
     this.waitingRuns.delete(job.id);
-    job.state.runCount += 1;
     if (trigger === "schedule") {
-      job.state.nextRunAt = computeNextRun(job.schedule, Math.max(startedAt, scheduledAt));
+      job.state.nextRunAt = this.nextRun(job, Math.max(startedAt, scheduledAt));
+      // Paused just now, for a schedule that cannot be read
+      if (!job.enabled) {
+        this.persist();
+        return;
+      }
     }
+    job.state.runCount += 1;
+    job.state.runningSince = startedAt;
     this.persist();
 
     const run: CronRunContext = {
@@ -323,10 +398,12 @@ export class Scheduler {
     };
     this.log.info({ jobId: job.id, name: job.name, runNum: run.runNum, trigger }, "Running scheduled task");
 
-    const execution = this.execute(job, run).finally(() => {
-      this.running.delete(job.id);
-      this.kick();
-    });
+    const execution = this.execute(job, run)
+      .catch((err) => this.log.error({ error: err, jobId: job.id }, "Could not finish off a scheduled task run"))
+      .finally(() => {
+        this.running.delete(job.id);
+        this.kick();
+      });
     this.running.set(job.id, execution);
   }
 
@@ -339,10 +416,19 @@ export class Scheduler {
     }
 
     const finishedAt = Date.now();
+    job.state.runningSince = undefined;
     this.log.info({ jobId: job.id, runNum: run.runNum, status: result.status, error: result.error }, "Scheduled task finished");
 
     // The job may have been deleted while it was running
     if (this.jobs.get(job.id) !== job) return;
+
+    // A one-time task whose bot was not connected has not had its run: it stays and is tried again shortly,
+    // instead of vanishing without having done or said anything
+    if (job.schedule.kind === "at" && result.notRun && run.trigger === "schedule") {
+      job.state.nextRunAt = finishedAt + AT_RETRY_MS;
+      this.persist();
+      return;
+    }
 
     // One-shot jobs are done after their run, whatever the outcome (the result was already posted to the chat).
     // One that still has its time ahead was only tried out with "run now", or rescheduled during this run.
@@ -351,7 +437,11 @@ export class Scheduler {
       return;
     }
 
-    this.opts.store.appendRun({
+    const failed = result.status === "error" || result.status === "timeout";
+    // A result that could not be delivered says nothing about the task: three of those in a row are a network
+    // outage, not a broken task. They neither add to the failures nor clear them.
+    const counts = failed && !result.transient;
+    this.recordRun({
       jobId: job.id,
       runNum: run.runNum,
       trigger: run.trigger,
@@ -361,24 +451,86 @@ export class Scheduler {
       status: result.status,
       output: result.output?.slice(0, MAX_STORED_OUTPUT_CHARS),
       error: result.error,
+      transient: failed && result.transient ? true : undefined,
     });
 
-    const failed = result.status === "error" || result.status === "timeout";
     job.state.lastRunAt = run.startedAt;
     job.state.lastStatus = result.status;
     job.state.lastError = failed ? result.error : undefined;
     job.state.lastDurationMs = finishedAt - run.startedAt;
-    job.state.consecutiveFailures = failed ? job.state.consecutiveFailures + 1 : 0;
+    if (!failed) job.state.consecutiveFailures = 0;
+    else if (counts) job.state.consecutiveFailures += 1;
 
     if (result.pauseReason) {
       this.pause(job, result.pauseReason);
-    } else if (job.state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    } else if (counts && job.state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
       this.pause(job, `${MAX_CONSECUTIVE_FAILURES} consecutive failures (last: ${result.error ?? result.status})`);
-      this.opts
-        .notify?.(job, `Scheduled task "${job.name}" was paused after ${MAX_CONSECUTIVE_FAILURES} consecutive failures.\nLast error: ${result.error ?? result.status}\nUse /cron to resume it.`)
-        .catch((err) => this.log.warn({ error: err, jobId: job.id }, "Failed to send scheduler notification"));
+      this.sendNotice(
+        job,
+        `Scheduled task "${job.name}" was paused after ${MAX_CONSECUTIVE_FAILURES} consecutive failures.\nLast error: ${result.error ?? result.status}\nUse /cron to resume it.`,
+      );
     }
     this.persist();
+  }
+
+  /**
+   * Sends a notice to the task's chat. It stays in the task's state until it has gone out, and tick() tries it
+   * again: whatever failed the task (a network outage) may well keep the notice from arriving too.
+   */
+  private sendNotice(job: CronJob, text?: string): void {
+    const notify = this.opts.notify;
+    if (!notify) return;
+    if (text !== undefined) job.state.pendingNotice = text;
+    const notice = job.state.pendingNotice;
+    if (!notice || this.notifying.has(job.id)) return;
+    this.notifying.add(job.id);
+    this.noticeTriedAt.set(job.id, Date.now());
+    const tries = (this.noticeTries.get(job.id) ?? 0) + 1;
+    this.noticeTries.set(job.id, tries);
+    notify(job, notice)
+      .then(() => {
+        this.noticeTriedAt.delete(job.id);
+        this.noticeTries.delete(job.id);
+        if (job.state.pendingNotice !== notice) return;
+        job.state.pendingNotice = undefined;
+        if (this.jobs.get(job.id) === job) this.persist();
+      })
+      .catch((err) => {
+        this.log.warn({ error: err, jobId: job.id, tries }, "Failed to send scheduler notification");
+        if (tries < NOTICE_MAX_TRIES || job.state.pendingNotice !== notice) return;
+        this.log.warn({ jobId: job.id, notice }, "Giving up on a scheduler notification that cannot be delivered");
+        this.noticeTries.delete(job.id);
+        job.state.pendingNotice = undefined;
+        if (this.jobs.get(job.id) === job) this.persist();
+      })
+      .finally(() => this.notifying.delete(job.id));
+  }
+
+  /** The next run of a task; one whose stored schedule cannot be read (edited by hand) is paused instead. */
+  private nextRun(job: CronJob, after: number): number | undefined {
+    try {
+      return computeNextRun(job.schedule, after);
+    } catch (err) {
+      this.pause(job, `Invalid schedule: ${err instanceof Error ? err.message : String(err)}`);
+      return undefined;
+    }
+  }
+
+  /** Run history is a record, not state: when it cannot be written (a full disk), the task carries on. */
+  private recordRun(record: CronRunRecord): void {
+    try {
+      this.opts.store.appendRun(record);
+    } catch (err) {
+      this.log.error({ error: err instanceof Error ? err.message : String(err), jobId: record.jobId }, "Could not save a scheduled task's run");
+    }
+  }
+
+  private deleteRuns(id: string): void {
+    try {
+      this.opts.store.deleteRuns(id);
+    } catch (err) {
+      this.log.warn({ error: err instanceof Error ? err.message : String(err), jobId: id }, "Could not delete a scheduled task's run history");
+    }
   }
 
   private pause(job: CronJob, reason: string): void {

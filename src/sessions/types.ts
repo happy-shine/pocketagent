@@ -9,6 +9,8 @@ export interface SessionHistoryItem {
   engine?: EngineType;
   author?: string;
   text: string;
+  // Length of the "[In reply to Name: quote]\n" in front of a user's text, when it answers another message
+  replyPrefix?: number;
 }
 
 export interface SessionUsage {

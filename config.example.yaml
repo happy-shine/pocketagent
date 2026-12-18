@@ -9,14 +9,26 @@ bots:
   # Telegram Bot
   - name: "my-telegram-bot"
     channel: telegram # telegram | discord
-    token: "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" # From @BotFather
-    # allowFrom:
+    token: "123456789:ABCdefGhIJKlmNoPQRsTUVwxyZ" # From @BotFather; or "${TELEGRAM_BOT_TOKEN}" to read it
+                                                  # from the environment of the shell that runs `pa start`
+    # engine: claude       # this bot's default engine, model and effort (otherwise defaultEngine and the
+    # model: opus          # engine's own defaults); /engine, /model and /effort change them per session
+    # effort: high
+    # dmPolicy: pairing    # who may talk to the bot in private: pairing (approve a code once, default) |
+    #                      # allowlist (only allowFrom) | open (anyone) | disabled
+    # groupPolicy: pairing # the same for groups
+    # allowFrom:           # user ids that need no pairing and may manage scheduled tasks in groups
     #   - "1465542100"
-    # groups:
+    # groups:              # groups the bot answers in
     #   "-1003981923249": true
+    # triggerWords: ["小助手", "hey bot"] # in groups the bot answers when @mentioned, replied to, or one of these appears
+    # followUp: queue      # a message sent while the agent works waits for the task to finish; the default,
+    #                      # "steer", adds it to the task in progress (/queue does this for one message)
     # interimText: message # text the agent writes before a tool call: "message" posts it right away as its
     #                      # own message (default); "final" keeps it for the end, in front of the answer
-    # contextFooter: false # drop the small "Context 25.6k / 150k · 17%" line under each reply (Claude and agy)
+    # contextFooter: false # drop the small "Context 25.6k / 150k · 17%" line under each reply (Claude, Codex and agy).
+    #                      # The second number is engines.contextLimitTokens: where the engine starts to compact
+    #                      # (agy: starts a new conversation), not a wall, so the turn that crosses it shows over 100%
     # streamText: false    # do not show replies while they are being written
     # richMessages: false  # Telegram: send tables and foldable sections as plain text, for readers with old apps
     # autoTitle: false     # do not name sessions after what they are about
@@ -30,17 +42,20 @@ bots:
 # open the dashboard under, such as a reverse proxy or a Tailscale host.
 # gateway:
 #   allowedHosts: ["my-mac.tailnet.ts.net"]
+#   port: 18790        # dashboard and local API; needs a restart to change
+#   logLevel: info     # debug | info | warn | error
 
-# Optional: Codex runs as one process per conversation (codex app-server), which keeps its connection between
-# messages. false starts a new process for every message (codex exec), as with a CLI too old for app-server.
+# Optional: engine settings (one `engines:` block for all of them)
 # engines:
-#   codex:
-#     appServer: true  # default
-
-# Optional: keep long chats sharp. Past this many tokens Claude Code and Codex summarize the conversation,
-# and Antigravity starts a new one with a handover of the recent turns. Grok keeps its own setting.
-# engines:
+#   # Keep long chats sharp. Past this many tokens Claude Code and Codex summarize the conversation, and
+#   # Antigravity starts a new one with a handover of the recent turns. Grok keeps its own setting.
 #   contextLimitTokens: 150000  # default; Claude Code takes 100000 at least; 0 leaves it to each CLI
+#   claude:
+#     binary: claude            # path of the CLI when it is not on PATH; the same for codex, agy and grok
+#   codex:
+#     # Codex runs as one process per conversation (codex app-server), which keeps its connection between
+#     # messages. false starts a new process for every message (codex exec), as with a CLI too old for app-server.
+#     appServer: true           # default
 
 # Optional: scheduled tasks (created by asking the bot in plain words, or via /cron)
 # scheduler:

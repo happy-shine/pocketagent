@@ -12,7 +12,8 @@ describe("Engine Capabilities Discovery", () => {
       { id: "custom-gemini", label: "Custom Gemini" },
     ]);
     expect(caps.models.length).toBeGreaterThan(0);
-    expect(caps.efforts.length).toBe(3);
+    // What `agy --help` lists for --effort
+    expect(caps.efforts.map((e) => e.id)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     expect(caps.supportsEffort).toBe(true);
     expect(caps.supportsCustomModel).toBe(true);
     // Custom model is merged
@@ -30,7 +31,7 @@ describe("Engine Capabilities Discovery", () => {
       chmodSync(binary, 0o755);
       const { models } = await discoverAgyCapabilities(binary, [], true);
       expect(models.find((m) => m.id === "gemini-4-hydrogen-xhigh")).toMatchObject({ defaultEffort: "xhigh", supportedEfforts: [{ id: "xhigh" }] });
-      expect(models.find((m) => m.id === "claude-opus-4-6-thinking")?.supportedEfforts?.map((e) => e.id)).toEqual(["low", "medium", "high"]);
+      expect(models.find((m) => m.id === "claude-opus-4-6-thinking")?.supportedEfforts?.map((e) => e.id)).toEqual(["none", "low", "medium", "high", "xhigh", "max"]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
       await discoverAgyCapabilities("agy", [], true).catch(() => {});

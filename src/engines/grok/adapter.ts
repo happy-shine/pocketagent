@@ -1,13 +1,14 @@
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import { engineEnv } from "../env.js";
 import { LineReader } from "../line-reader.js";
-import { terminate } from "../process-errors.js";
+import { describeSpawnFailure, terminate, terminateAll } from "../process-errors.js";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
-import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
+import { buildContextHandoverPrimer, buildContextUpdate } from "../../sessions/handover.js";
 import { buildSystemPromptParts, prioritizeSystemPromptParts } from "../prompt.js";
 import type {
   BotIdentity,
@@ -18,42 +19,75 @@ import type {
   EngineRuntimeConfig,
 } from "../types.js";
 import { discoverGrokCapabilities } from "./discovery.js";
-import { buildGrokSpawnArgs, GrokEventMapper, parseGrokJsonLine } from "./parser.js";
-import { claudeStyleHooks, steerHookUrl, STEER_URL_ENV } from "../../steer/steer.js";
+import { buildGrokSpawnArgs, GrokEventMapper, grokPromptWithRules, grokRulesFitArgv, parseGrokJsonLine } from "./parser.js";
+import { claudeStyleHooks, steerHookUrl, STEER_URL_ENV, writeHookFile } from "../../steer/steer.js";
 import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../memory/prompt.js";
 
 const GROK_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 const MAX_STDERR_LENGTH = 4000;
+// How long Grok gets to exit by itself once its turn has ended; it saves the session on its way out
+const EXIT_GRACE_MS = 8000;
+// Grok saying that a session is gone ("Session not found", "Session does not exist: <id>", "Failed to restore session
+// from remote: 404 Not Found"). An unknown model, an API 404 or an MCP server's "command not found" is not that.
+const SESSION_GONE_RE = /\b(session|conversation)\b.{0,80}(not found|does not exist|no such|\b404\b)|\b(no such|unknown)\b.{0,20}\b(session|conversation)\b/i;
+const GONE_RE = /not found|does not exist|no such|\b404\b/i;
 
 type TurnOutcome = "ok" | "resume_failed";
+
+/** Whether Grok's own words say that the session it was asked to resume no longer exists. */
+export function isGrokSessionGone(text: string, resumeSessionId: string): boolean {
+  return text
+    .split("\n")
+    .some((line) => SESSION_GONE_RE.test(line) || (line.includes(resumeSessionId) && GONE_RE.test(line)));
+}
+
+function errorMessage(events: EngineEvent[]): string {
+  const error = events.find((e) => e.type === "error");
+  return error?.type === "error" ? error.message : "";
+}
+
+/** Whether `done` settles within `ms`. */
+function settlesWithin(done: Promise<unknown>, ms: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), ms);
+    void done.then(() => {
+      clearTimeout(timer);
+      resolve(true);
+    });
+  });
+}
 
 export class GrokEngineAdapter implements EngineAdapter {
   readonly type = "grok" as const;
   readonly supportsSteer = true;
 
   private processes = new Map<string, EngineProcess>();
+  // Every Grok process that has not exited yet, also one a /stop or a release is still ending
+  private running = new Set<ChildProcess>();
   private interrupted = new Set<string>();
   private config: EngineRuntimeConfig;
   private log: Logger;
+  private exitGraceMs: number;
 
-  constructor(config: EngineRuntimeConfig, log: Logger) {
+  constructor(config: EngineRuntimeConfig, log: Logger, exitGraceMs: number = EXIT_GRACE_MS) {
     this.config = config;
     this.log = log.child({ module: "grok-engine-adapter" });
-    this.installSteerHooks();
+    this.exitGraceMs = exitGraceMs;
   }
 
   /**
    * Grok reads project hooks only at a trusted git repository root, which session workspaces are not, so the
    * steer hooks are global. They do nothing in grok processes PocketAgent did not start (no steer URL set).
+   * Checked before every turn, not once at start-up: a machine that never runs Grok gets no ~/.grok/hooks, and a
+   * file that was deleted, or that names a Node which is gone, is put right.
    */
   private installSteerHooks(): void {
-    const file = join(process.env.GROK_HOME ?? join(homedir(), ".grok"), "hooks", "pocketagent-steer.json");
-    const content = JSON.stringify(claudeStyleHooks("grok"), null, 2) + "\n";
+    // An empty GROK_HOME is no GROK_HOME, as for Grok itself
+    const file = join(process.env.GROK_HOME || join(homedir(), ".grok"), "hooks", "pocketagent-steer.json");
     try {
-      if (existsSync(file) && readFileSync(file, "utf-8") === content) return;
-      mkdirSync(join(file, ".."), { recursive: true });
-      writeFileSync(file, content);
-      this.log.info({ file }, "Installed Grok steer hooks");
+      if (writeHookFile(file, JSON.stringify(claudeStyleHooks("grok"), null, 2) + "\n")) {
+        this.log.info({ file }, "Installed Grok steer hooks");
+      }
     } catch (err) {
       this.log.warn({ error: err instanceof Error ? err.message : String(err), file }, "Could not install Grok steer hooks");
     }
@@ -108,15 +142,25 @@ export class GrokEngineAdapter implements EngineAdapter {
     ep.lastActiveAt = Date.now();
     this.clearIdleTimer(session.sessionId);
     this.interrupted.delete(session.sessionId);
+    this.installSteerHooks();
 
     try {
       const outcome = yield* this.runTurn(session, ep, text, botId, botExtraArgs, identity);
       if (outcome === "resume_failed") {
         // Grok session vanished (e.g. ~/.grok/sessions was cleared): start fresh with a context handover
-        this.log.warn({ sessionId: session.sessionId, grokSessionId: session.grokSessionId }, "Grok session not found, starting a new one");
+        const lost = session.grokSessionId;
+        this.log.warn({ sessionId: session.sessionId, grokSessionId: lost }, "Grok session not found, starting a new one");
         session.grokSessionId = undefined;
         ep.engineSessionId = undefined;
-        yield* this.runTurn(session, ep, text, botId, botExtraArgs, identity);
+        try {
+          yield* this.runTurn(session, ep, text, botId, botExtraArgs, identity);
+        } finally {
+          // No new session came of it either: whatever was wrong, the old one may still be there next time
+          if (!session.grokSessionId) {
+            session.grokSessionId = lost;
+            ep.engineSessionId = lost;
+          }
+        }
       }
     } finally {
       this.interrupted.delete(session.sessionId);
@@ -142,6 +186,13 @@ export class GrokEngineAdapter implements EngineAdapter {
     let fullPrompt = text;
     let rules: string | undefined;
     const prevMemorySeen = session.memorySeen?.grok;
+    const restoreMemorySeen = () => {
+      if (!session.memorySeen) return;
+      if (prevMemorySeen === undefined) delete session.memorySeen.grok;
+      else session.memorySeen.grok = prevMemorySeen;
+    };
+    // The dashboard can delete a session's workspace while the session is still held here
+    mkdirSync(ep.workspaceDir, { recursive: true });
     const memory = sessionMemorySnapshot(this.config.memoryDir, botId, session);
     const systemParts = buildSystemPromptParts({
       agentsDir: this.config.agentsDir,
@@ -162,7 +213,7 @@ export class GrokEngineAdapter implements EngineAdapter {
     }
 
     if (!resumeSessionId) {
-      // Grok only auto-loads AGENTS.md in trusted folders, so the system prompt goes in via --rules
+      // Grok only auto-loads AGENTS.md (and .grok/rules) in trusted folders, so the system prompt goes in via --rules
       rules = prioritizedRules;
       markMemorySeen(session, "grok", memory);
 
@@ -173,17 +224,18 @@ export class GrokEngineAdapter implements EngineAdapter {
         }
       }
     } else if (session.lastEngine && session.lastEngine !== "grok") {
-      const deltaTurns = getDeltaTurnsForEngine(session, "grok", text);
-      if (deltaTurns.length > 0) {
-        const deltaLines = deltaTurns.map(
-          (t) => `[${t.role === "assistant" ? `Assistant (${t.engine})` : "User"}]: ${t.text}`,
-        );
-        fullPrompt = `[Context Update while you were away]\n${deltaLines.join("\n")}\n\n${text}`;
-      }
+      const update = buildContextUpdate(session, "grok", text);
+      if (update) fullPrompt = `${update}\n\n${text}`;
     }
     const memoryUpdate = takeMemoryUpdate(this.config.memoryDir, botId, session, "grok");
     if (memoryUpdate) {
       fullPrompt = `${memoryUpdate}\n\n${fullPrompt}`;
+    }
+    // --rules is the only way Grok takes a system prompt, and it has no file form. One too large for the command
+    // line would keep the process from starting, so it leads the first prompt instead.
+    if (rules && !grokRulesFitArgv(rules)) {
+      fullPrompt = grokPromptWithRules(rules, fullPrompt);
+      rules = undefined;
     }
 
     const isForeignModel = (m?: string) => {
@@ -225,9 +277,13 @@ export class GrokEngineAdapter implements EngineAdapter {
     const proc = spawn(spawnCmd.cmd, spawnCmd.args, {
       stdio: ["ignore", "pipe", "pipe"],
       cwd: ep.workspaceDir,
-      env: { ...process.env, POCKETAGENT_SESSION_ID: session.sessionId, [STEER_URL_ENV]: steerHookUrl(this.config.apiPort) },
+      env: engineEnv({ POCKETAGENT_SESSION_ID: session.sessionId, [STEER_URL_ENV]: steerHookUrl(this.config.apiPort) }),
     });
     ep.process = proc;
+    if (proc.pid !== undefined) {
+      this.running.add(proc);
+      proc.once("exit", () => this.running.delete(proc));
+    }
 
     let stderr = "";
     proc.stderr?.on("data", (chunk: Buffer) => {
@@ -240,13 +296,22 @@ export class GrokEngineAdapter implements EngineAdapter {
     });
 
     const mapper = new GrokEventMapper();
-    let sawEvent = false;
+    // Grok got as far as running the session: any event that is not an error
+    let sawProgress = false;
     let sawResult = false;
+    // An error event that no "end" has followed yet. Grok reports a /stop as one, and carries on after some, so
+    // only the end of its output tells whether the error failed the turn.
+    let heldError: EngineEvent[] | undefined;
+    // Grok wrote or did something after that error, which is what "carried on" means: an "end" right behind the
+    // error (a rejected key, say) is the turn failing, not getting over it
+    let workedOnAfterError = false;
+    let failedAtEnd = false;
 
     try {
       if (!proc.stdout) {
         const { spawnError } = await exited;
-        const message = `Could not start Grok${spawnError ? `: ${spawnError.message}` : ""}`;
+        if (!resumeSessionId) restoreMemorySeen();
+        const message = describeSpawnFailure("Grok", proc, spawnError) ?? `Could not start Grok${spawnError ? `: ${spawnError.message}` : ""}`;
         yield { type: "error", message };
         yield { type: "result", result: message, isError: true };
         return "ok";
@@ -257,28 +322,57 @@ export class GrokEngineAdapter implements EngineAdapter {
       for await (const line of lines) {
         const jsonEvent = parseGrokJsonLine(line);
         if (!jsonEvent) continue;
-        sawEvent = true;
+        const mapped = mapper.map(jsonEvent);
+        if (jsonEvent.type === "error") {
+          heldError = mapped;
+          workedOnAfterError = false;
+          continue;
+        }
+        sawProgress = true;
 
         // The pre-assigned session exists (and is resumable) once Grok starts streaming
-        if (newSessionId && !session.grokSessionId && jsonEvent.type !== "error") {
+        if (newSessionId && !session.grokSessionId) {
           session.grokSessionId = newSessionId;
           ep.engineSessionId = newSessionId;
           yield { type: "session_started", sessionId: newSessionId };
         }
 
-        for (const ev of mapper.map(jsonEvent)) {
+        for (const ev of mapped) {
           if (ev.type === "session_started") {
             if (ev.sessionId === session.grokSessionId) continue;
             session.grokSessionId = ev.sessionId;
             ep.engineSessionId = ev.sessionId;
           }
-          if (ev.type === "result") sawResult = true;
+          if (ev.type === "result") {
+            // A /stop got there first; the turn is reported as interrupted below
+            if (this.interrupted.has(session.sessionId)) continue;
+            sawResult = true;
+            if (heldError && !workedOnAfterError) {
+              failedAtEnd = true;
+              yield* heldError;
+              break;
+            }
+          } else if (ev.type !== "session_started") {
+            workedOnAfterError = true;
+          }
           yield ev;
         }
+        if (sawResult) break;
+      }
+
+      if (sawResult) {
+        if (heldError && !failedAtEnd) {
+          this.log.info({ sessionId: session.sessionId, error: errorMessage(heldError) }, "Grok carried on after an error");
+        }
+        // The next turn resumes the session this process is still saving, so wait for it to go, but not for ever
+        if (!(await settlesWithin(exited, this.exitGraceMs))) {
+          this.log.warn({ sessionId: session.sessionId }, "Grok did not exit after its turn ended, ending it");
+          await terminateAll([proc]);
+        }
+        return "ok";
       }
 
       const { code, spawnError } = await exited;
-      if (sawResult) return "ok";
 
       if (this.interrupted.has(session.sessionId)) {
         yield { type: "result", result: "(Interrupted)", isError: false };
@@ -286,21 +380,23 @@ export class GrokEngineAdapter implements EngineAdapter {
       }
 
       const errText = stderr.trim();
-      if (resumeSessionId && !sawEvent && code !== 0 && /not found|404/i.test(errText)) {
-        if (session.memorySeen) {
-          if (prevMemorySeen === undefined) delete session.memorySeen.grok;
-          else session.memorySeen.grok = prevMemorySeen;
-        }
+      if (
+        resumeSessionId && !sawProgress && (code !== 0 || heldError) &&
+        isGrokSessionGone(`${errText}\n${heldError ? errorMessage(heldError) : ""}`, resumeSessionId)
+      ) {
+        restoreMemorySeen();
         return "resume_failed";
       }
 
-      if (spawnError || code !== 0) {
-        if (!resumeSessionId && !session.grokSessionId && session.memorySeen) {
-          if (prevMemorySeen === undefined) delete session.memorySeen.grok;
-          else session.memorySeen.grok = prevMemorySeen;
+      if (heldError || spawnError || code !== 0) {
+        if (!resumeSessionId && !session.grokSessionId) restoreMemorySeen();
+        if (heldError) {
+          yield* heldError;
+          return "ok";
         }
         const detail = spawnError ? spawnError.message : errText.split("\n").slice(-3).join("\n");
-        const message = `Grok exited${code !== null ? ` with code ${code}` : ""}${detail ? `: ${detail}` : ""}`;
+        const message = describeSpawnFailure("Grok", proc, spawnError)
+          ?? `Grok exited${code !== null ? ` with code ${code}` : ""}${detail ? `: ${detail}` : ""}`;
         yield { type: "error", message };
         yield { type: "result", result: message, isError: true };
       } else {
@@ -357,12 +453,11 @@ export class GrokEngineAdapter implements EngineAdapter {
     this.processes.delete(sessionId);
   }
 
+  /** Returns once every Grok process is gone: the caller exits next, and a kill left to a timer would never come. */
   async shutdown(): Promise<void> {
-    for (const [id, ep] of this.processes) {
-      this.clearIdleTimer(id);
-      if (ep.process) terminate(ep.process);
-    }
+    for (const id of this.processes.keys()) this.clearIdleTimer(id);
     this.processes.clear();
+    await terminateAll(this.running);
   }
 
   private scheduleIdle(sessionId: string): void {

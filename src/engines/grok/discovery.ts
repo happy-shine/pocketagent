@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { EngineCapabilities, ModelInfo, EffortInfo } from "../types.js";
 
@@ -9,6 +10,9 @@ const execFileAsync = promisify(execFile);
 let cachedCapabilities: EngineCapabilities | null = null;
 let lastFetchedAt = 0;
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+// A list `grok models` could not give is asked for again soon: the CLI may only have been busy, or not logged in yet
+const FAILED_CACHE_TTL_MS = 30 * 1000;
+let cacheTtlMs = CACHE_TTL_MS;
 
 interface RawGrokEffort {
   id?: string;
@@ -94,7 +98,8 @@ export function parseGrokModelsOutput(stdout: string): { defaultModel?: string; 
 function readGrokModelsCache(): Map<string, RawGrokModelInfo> {
   const result = new Map<string, RawGrokModelInfo>();
   try {
-    const grokHome = process.env.GROK_HOME || join(process.env.HOME || "", ".grok");
+    // os.homedir(), not $HOME: Windows does not set that
+    const grokHome = process.env.GROK_HOME || join(homedir(), ".grok");
     const cachePath = join(grokHome, "models_cache.json");
     if (!existsSync(cachePath)) return result;
     const data = JSON.parse(readFileSync(cachePath, "utf-8"));
@@ -136,7 +141,7 @@ export async function discoverGrokCapabilities(
   forceRefresh: boolean = false,
 ): Promise<EngineCapabilities> {
   const now = Date.now();
-  if (!forceRefresh && cachedCapabilities && now - lastFetchedAt < CACHE_TTL_MS) {
+  if (!forceRefresh && cachedCapabilities && now - lastFetchedAt < cacheTtlMs) {
     return cachedCapabilities;
   }
 
@@ -185,5 +190,6 @@ export async function discoverGrokCapabilities(
     supportsCustomModel: true,
   };
   lastFetchedAt = now;
+  cacheTtlMs = listed.ids.length > 0 ? CACHE_TTL_MS : FAILED_CACHE_TTL_MS;
   return cachedCapabilities;
 }

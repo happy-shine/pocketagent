@@ -14,7 +14,9 @@ import { MemoryError, MemoryWriter, parseMemoryMeta, type ScopeRef } from "./wri
  *   consolidate  at most once a day, expired memories are dropped and a side session merges duplicates
  *
  * Automatic writers only touch the chat store: anyone in a group can talk, and the bot's lessons should not be
- * set by whoever happens to speak. The agent can still write either store itself.
+ * set by whoever happens to speak. The agent can still write either store itself. Deleted memories go to the store's
+ * trash (see store.ts), so a wrong merge can be put right by hand. The daily tidying of index and trash is done for
+ * both stores: it decides nothing, the index only follows the files.
  */
 
 export type MemoryOp =
@@ -39,6 +41,7 @@ export type SideRunner = (opts: {
 }) => Promise<string>;
 
 const MEMORY_TYPES = new Set(["user", "feedback", "project", "reference"]);
+// For new files. One the chat's agent named otherwise (feedback_no_emoji.md) can still be updated and deleted
 const FILE_NAME = /^[a-z0-9][a-z0-9-]{0,63}\.md$/;
 // Deletions the user asked for, or of wrong or private facts, are final for automatic writers
 const FINAL_TOMBSTONES = new Set(["user_request", "incorrect", "privacy"]);
@@ -46,6 +49,15 @@ const MAX_OPS = 12;
 const STATE_FILE = ".auto.json";
 // Existing memories quoted in full in a prompt; beyond this only their index lines
 const MAX_QUOTED_BYTES = 40 * 1024;
+// After a side run fails, the next one waits this long, doubled for every further failure in a row
+const RETRY_BASE_MS = 5 * 60_000;
+const RETRY_MAX_MS = 60 * 60_000;
+// How soon to look again when a review that was not to wait finds the chat in the middle of a turn
+const BUSY_RECHECK_MS = 5_000;
+
+function retryDelay(failures: number): number {
+  return Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10));
+}
 
 // The chat agent sometimes wraps its JSON in a code fence or a sentence despite being told not to
 export function parseMemoryOps(output: string): MemoryOp[] | null {
@@ -110,7 +122,7 @@ export function applyMemoryOps(store: MemoryWriter, ref: ScopeRef, list: MemoryO
   const final = new Set(store.tombstones("chat", ref).filter((t) => FINAL_TOMBSTONES.has(t.reason)).map((t) => t.file));
 
   for (const op of ops) {
-    if (!FILE_NAME.test(op.file) || !isMemoryFileName(op.file)) {
+    if (!isMemoryFileName(op.file) || (!existing.has(op.file) && !FILE_NAME.test(op.file))) {
       result.skipped.push({ file: op.file, why: "file names are short kebab-case .md names" });
       if (op.action === "write") writeFailed = true;
       continue;
@@ -396,6 +408,10 @@ export function buildRecallBlock(
 
 interface AutoState {
   consolidatedAt?: number;
+  tidiedAt?: number;
+  // Consolidation runs that failed in a row, and when the last of them did
+  failures?: number;
+  failedAt?: number;
 }
 
 export interface MemoryAutopilotOptions {
@@ -410,6 +426,8 @@ export interface MemoryAutopilotOptions {
   saveCursor: (session: Session, turnId: string) => Promise<void>;
   /** Whether sessions are to be named after what they are about. */
   autoTitle?: () => boolean;
+  /** Whether a turn of the session's conversation is running: its review waits, so that it reads how the turn ended. */
+  isBusy?: (session: Session) => boolean;
   now?: () => number;
 }
 
@@ -420,6 +438,8 @@ export class MemoryAutopilot {
   private running = new Map<string, Promise<void>>();
   // Recalled memories per session, so a memory is added once until it changes
   private recalled = new Map<string, Set<string>>();
+  // Reviews of a chat that failed in a row, and when the next may start
+  private failures = new Map<string, { count: number; retryAt: number }>();
   private stopped = false;
 
   constructor(private opts: MemoryAutopilotOptions) {}
@@ -464,14 +484,25 @@ export class MemoryAutopilot {
     const pending = transcriptSince(session.turns, session.memoryCursor, this.opts.timezone()).userTurns;
     if (pending === 0) return;
     const delay = pending >= auto.maxPendingTurns ? 0 : auto.idleSeconds * 1000;
-    const prev = this.timers.get(session.sessionId);
+    // An engine that is down would otherwise be tried again after every turn, for minutes each time
+    const retryIn = (this.failures.get(session.chatId)?.retryAt ?? 0) - this.now;
+    this.arm(session.sessionId, Math.max(delay, retryIn), Math.max(delay, BUSY_RECHECK_MS));
+  }
+
+  /** Reviews the session after `delay`; if a turn is running then, looks again every `recheck`. */
+  private arm(sessionId: string, delay: number, recheck: number): void {
+    const prev = this.timers.get(sessionId);
     if (prev) clearTimeout(prev);
     const timer = setTimeout(() => {
-      this.timers.delete(session.sessionId);
-      void this.review(session.sessionId);
+      this.timers.delete(sessionId);
+      const session = this.opts.findSession(sessionId);
+      if (!session || this.stopped) return;
+      // A turn that began meanwhile has no outcome to read yet. It ends with a noteTurn, unless it fails
+      if (this.opts.isBusy?.(session)) this.arm(sessionId, recheck, recheck);
+      else void this.review(sessionId);
     }, delay);
     timer.unref?.();
-    this.timers.set(session.sessionId, timer);
+    this.timers.set(sessionId, timer);
   }
 
   /** Reviews the session's new turns and saves what they taught; then tidies the chat if it is due. */
@@ -482,7 +513,14 @@ export class MemoryAutopilot {
       // The session may have moved on while an earlier run of this chat finished
       const live = this.opts.findSession(sessionId);
       if (!live || !this.enabled()) return;
-      await this.reviewNow(live);
+      try {
+        await this.reviewNow(live);
+        this.failures.delete(live.chatId);
+      } catch (err) {
+        const count = (this.failures.get(live.chatId)?.count ?? 0) + 1;
+        this.failures.set(live.chatId, { count, retryAt: this.now + retryDelay(count) });
+        throw err;
+      }
       await this.consolidateIfDue(live);
     });
   }
@@ -516,7 +554,7 @@ export class MemoryAutopilot {
     const title = naming() ? session.title ?? "" : undefined;
     const prompt = buildReviewPrompt({ store: this.opts.store, ref, today: localDate(tz), tz, transcript: text, seen, title });
 
-    // An engine failure leaves the cursor where it was, so the next turn retries these
+    // An engine failure leaves the cursor where it was, so a later turn retries these (see noteTurn)
     const output = await this.opts.runSide({
       chatId: session.chatId,
       channelType: session.channelType,
@@ -549,7 +587,15 @@ export class MemoryAutopilot {
     const dir = this.opts.store.scopeDir("chat", ref);
     const statePath = join(dir, STATE_FILE);
     const state = readState(statePath);
-    if (state.consolidatedAt && this.now - state.consolidatedAt < auto.consolidateHours * 3_600_000) return;
+    const interval = auto.consolidateHours * 3_600_000;
+    // Also for a chat with too few memories to consolidate, and no more often when that keeps failing
+    if (!state.tidiedAt || this.now - state.tidiedAt >= interval) {
+      this.tidy(ref);
+      state.tidiedAt = this.now;
+      writeState(dir, statePath, state);
+    }
+    const last = state.failures ? state.failedAt : state.consolidatedAt;
+    if (last && this.now - last < (state.failures ? retryDelay(state.failures) : interval)) return;
 
     const today = localDate(tz);
     const dropped = dropExpired(this.opts.store, ref, today);
@@ -557,14 +603,21 @@ export class MemoryAutopilot {
     if (this.opts.store.list("chat", ref).length < auto.consolidateMinMemories) return;
 
     const seen: SeenMemories = new Map();
-    const output = await this.opts.runSide({
-      chatId: session.chatId,
-      channelType: session.channelType,
-      isGroup: Boolean(session.isGroup),
-      purpose: "consolidate",
-      prompt: buildConsolidationPrompt({ store: this.opts.store, ref, today, tz, seen }),
-      timeoutMs: auto.timeoutMinutes * 60_000,
-    });
+    let output: string;
+    try {
+      output = await this.opts.runSide({
+        chatId: session.chatId,
+        channelType: session.channelType,
+        isGroup: Boolean(session.isGroup),
+        purpose: "consolidate",
+        prompt: buildConsolidationPrompt({ store: this.opts.store, ref, today, tz, seen }),
+        timeoutMs: auto.timeoutMinutes * 60_000,
+      });
+    } catch (err) {
+      // Without this it would run again after every review
+      writeState(dir, statePath, { ...state, failures: (state.failures ?? 0) + 1, failedAt: this.now });
+      throw err;
+    }
     const ops = parseMemoryOps(output);
     if (ops === null) {
       this.opts.log.warn({ chatId: session.chatId, output: output.slice(0, 300) }, "Memory consolidation gave no usable JSON");
@@ -572,7 +625,21 @@ export class MemoryAutopilot {
       const result = applyMemoryOps(this.opts.store, ref, ops, seen);
       this.opts.log.info({ chatId: session.chatId, ...result }, "Consolidated chat memories");
     }
-    writeState(dir, statePath, { ...state, consolidatedAt: this.now });
+    writeState(dir, statePath, { consolidatedAt: this.now, tidiedAt: state.tidiedAt });
+  }
+
+  /** Upkeep that needs no judgement, for both stores: index lines without a file, files without a line, old trash. */
+  private tidy(ref: ScopeRef): void {
+    for (const scope of ["chat", "bot"] as const) {
+      try {
+        const done = this.opts.store.tidy(scope, ref, this.now);
+        if (done.dropped.length || done.added.length || done.purged.length) {
+          this.opts.log.info({ chatId: ref.chatId, scope, ...done }, "Tidied the memory index and trash");
+        }
+      } catch (err) {
+        this.opts.log.warn({ err, chatId: ref.chatId, scope }, "Could not tidy the memory store");
+      }
+    }
   }
 }
 

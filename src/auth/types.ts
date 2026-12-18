@@ -32,4 +32,6 @@ export interface PairingRequest {
   code: string;
   createdAt: number;
   expiresAt: number;
+  // Whether the code was asked for in a group; absent in requests stored by older versions
+  isGroup?: boolean;
 }

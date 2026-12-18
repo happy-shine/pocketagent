@@ -35,7 +35,7 @@ export class PairingManager {
     }
   }
 
-  challenge(senderId: string, senderName: string, channelType: string, chatId: string): PairingRequest {
+  challenge(senderId: string, senderName: string, channelType: string, chatId: string, isGroup?: boolean): PairingRequest {
     this.load();
     this.cleanup();
     // Per chat: approving a code also opens its chat, so a group must not answer with the code of a direct chat
@@ -50,6 +50,7 @@ export class PairingManager {
       senderName,
       channelType,
       chatId,
+      isGroup,
       code: generateCode(),
       createdAt: Date.now(),
       expiresAt: Date.now() + EXPIRY_MS,
@@ -59,7 +60,11 @@ export class PairingManager {
     return req;
   }
 
-  approve(code: string): { senderId: string; chatId?: string } | null {
+  /**
+   * Takes a pending request. `groupId` is the chat to open along with the sender: set when the code was asked for
+   * in a group, not for a direct chat (whose id differs from the user's on Discord).
+   */
+  approve(code: string): { senderId: string; chatId?: string; channelType: string; groupId?: string } | null {
     this.load();
     this.cleanup();
     const idx = this.requests.findIndex((r) => r.code === code.toUpperCase());
@@ -67,7 +72,8 @@ export class PairingManager {
     const req = this.requests[idx];
     this.requests.splice(idx, 1);
     this.persist();
-    return { senderId: req.senderId, chatId: req.chatId };
+    const inGroup = req.isGroup ?? Boolean(req.chatId && req.chatId !== req.senderId);
+    return { senderId: req.senderId, chatId: req.chatId, channelType: req.channelType, groupId: inGroup ? req.chatId : undefined };
   }
 
   listPending(): PairingRequest[] {

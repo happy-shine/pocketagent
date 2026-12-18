@@ -1,3 +1,5 @@
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { basename, delimiter, dirname, isAbsolute, join } from "node:path";
 import type { EngineType } from "../engines/types.js";
 
 /**
@@ -75,6 +77,55 @@ export function steerHookUrl(apiPort: number): string {
 }
 
 /**
+ * The Node to name in hook commands. `process.execPath` is the resolved binary, with Homebrew a versioned folder
+ * (/opt/homebrew/Cellar/node/26.7.0/bin/node) that `brew upgrade node` deletes while the gateway runs and the hook
+ * files stay. A `node` on PATH that links to the same binary (/opt/homebrew/bin/node) goes on working afterwards.
+ */
+export function resolveHookNode(execPath: string = process.execPath, pathVar: string = process.env.PATH ?? ""): string {
+  let real: string;
+  try {
+    real = realpathSync(execPath);
+  } catch {
+    return execPath;
+  }
+  for (const dir of pathVar.split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, basename(execPath));
+    try {
+      if (candidate !== real && realpathSync(candidate) === real) return candidate;
+    } catch {
+      // No node in this folder
+    }
+  }
+  return execPath;
+}
+
+// Looked up once: after an upgrade removed the versioned folder, the link can no longer be matched to it
+let hookNode: string | undefined;
+
+/**
+ * Writes a hook file, whole or not at all (a CLI may read it at any moment), unless it already holds `content`.
+ * Returns whether it wrote.
+ */
+export function writeHookFile(file: string, content: string): boolean {
+  try {
+    if (readFileSync(file, "utf-8") === content) return false;
+  } catch {
+    // Not there yet
+  }
+  mkdirSync(dirname(file), { recursive: true });
+  const partial = `${file}.${process.pid}.tmp`;
+  try {
+    writeFileSync(partial, content);
+    renameSync(partial, file);
+  } catch (err) {
+    rmSync(partial, { force: true });
+    throw err;
+  }
+  return true;
+}
+
+/**
  * Shell command for a CLI hook: forwards the hook's JSON input to the gateway and prints the answer. It does
  * nothing outside PocketAgent (no steer URL in the environment) and prints `{}`, i.e. "carry on", on any failure.
  * Run Node directly: the CLIs use cmd.exe on Windows, where POSIX tests and single-quoted JSON do not work.
@@ -135,7 +186,8 @@ if (!target) {
   // Go's Windows exec.Command("cmd", "/c", command) escapes embedded double quotes.
   // This loader has no whitespace or shell operators, so Windows needs none.
   if (process.platform === "win32") return `node -e ${loader}`;
-  const executable = `'${process.execPath.replace(/'/g, "'\\''")}'`;
+  hookNode ??= resolveHookNode();
+  const executable = `'${hookNode.replace(/'/g, "'\\''")}'`;
   return `${executable} -e "${loader}"`;
 }
 
@@ -201,6 +253,34 @@ export function canDeliver(
   return false;
 }
 
+/**
+ * What the gateway knows about the turn a session is running. A hook proves nothing but the session id, which every
+ * program started inside that turn inherits: a `grok` run from a Claude turn's shell fires the global Grok hook with
+ * it, and a replaced Antigravity conversation still runs the workspace's hooks while it writes its handover note.
+ */
+export interface SteerCaller {
+  // Engine of the running turn; a hook of another engine gets nothing
+  engine?: string;
+  // The session's Antigravity conversation, or null while it has none; the hook must come from that one
+  agyConversationId?: string | null;
+  // The session's Grok session; a hook that names another one gets nothing
+  grokSessionId?: string;
+}
+
+function isExpectedCaller(engine: EngineType, payload: HookPayload, expected: SteerCaller): boolean {
+  if (expected.engine !== undefined && expected.engine !== engine) return false;
+  if (engine === "agy" && expected.agyConversationId !== undefined) {
+    // Antigravity sends conversationId with every hook payload
+    const theirs = typeof payload.conversationId === "string" && payload.conversationId ? payload.conversationId : null;
+    return theirs === expected.agyConversationId;
+  }
+  if (engine === "grok" && expected.grokSessionId) {
+    const theirs = payload.session_id ?? payload.sessionId;
+    if (typeof theirs === "string" && theirs && theirs !== expected.grokSessionId) return false;
+  }
+  return true;
+}
+
 /** The hook's stdout that hands `text` to the agent, in the format the engine expects for that event. */
 export function hookResponse(engine: EngineType, event: string, text: string): Record<string, unknown> {
   if (engine === "agy") {
@@ -213,7 +293,8 @@ export function hookResponse(engine: EngineType, event: string, text: string): R
 
 /**
  * Answers a steer hook: the stdout that hands the session's waiting messages to the agent, or `{}` when there
- * are none or the hook fired where they cannot be delivered. Delivered messages leave the mailbox.
+ * are none or the hook fired where they cannot be delivered. Delivered messages leave the mailbox. With `expected`,
+ * a hook that does not belong to the session's running turn gets `{}` and the messages stay.
  */
 export function answerSteerHook(
   mailbox: SteerMailbox,
@@ -222,9 +303,11 @@ export function answerSteerHook(
   sessionId: string,
   payload: HookPayload,
   agyConversationId?: string,
+  expected?: SteerCaller,
 ): { output: Record<string, unknown>; delivered: SteerItem[] } {
   if (!STEER_ENGINES.has(engine as EngineType)) return { output: {}, delivered: [] };
   const type = engine as EngineType;
+  if (expected && !isExpectedCaller(type, payload, expected)) return { output: {}, delivered: [] };
   if (!canDeliver(type, event, payload, agyConversationId)) return { output: {}, delivered: [] };
   // Antigravity hands a stop's reason to the model as a system message, which it tends to ignore. Holding the
   // stop off instead runs another model call, whose PreInvocation hook delivers the message as the user's.

@@ -3,6 +3,18 @@ import { z } from "zod";
 export const EngineTypeSchema = z.enum(["claude", "codex", "agy", "grok"]);
 export type EngineType = z.infer<typeof EngineTypeSchema>;
 
+// Chat, user and channel ids. YAML reads an unquoted id as a number; it is still the same id.
+function isTimezone(name: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: name });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const idListSchema = z.array(z.union([z.string(), z.number().transform(String)]));
+
 const customModelSchema = z.object({
   id: z.string(),
   label: z.string(),
@@ -11,7 +23,7 @@ const customModelSchema = z.object({
 
 const telegramGroupSchema = z.object({
   enabled: z.boolean().default(true),
-  allowFrom: z.array(z.string()).optional(),
+  allowFrom: idListSchema.optional(),
   triggerWords: z.array(z.string()).optional(),
 });
 
@@ -19,14 +31,14 @@ const telegramChannelSchema = z.object({
   botToken: z.string().min(1, "botToken is required"),
   dmPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).default("pairing"),
   groupPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).default("disabled"),
-  allowFrom: z.array(z.string()).default([]),
+  allowFrom: idListSchema.default([]),
   groups: z.record(z.string(), telegramGroupSchema).default({}),
 });
 
 const discordGuildSchema = z.object({
   enabled: z.boolean().default(true),
-  allowedChannels: z.array(z.string()).optional(),
-  allowFrom: z.array(z.string()).optional(),
+  allowedChannels: idListSchema.optional(),
+  allowFrom: idListSchema.optional(),
   triggerWords: z.array(z.string()).optional(),
 });
 
@@ -34,7 +46,7 @@ const discordChannelSchema = z.object({
   botToken: z.string().min(1, "botToken is required"),
   dmPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).default("pairing"),
   guildPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).default("disabled"),
-  allowFrom: z.array(z.string()).default([]),
+  allowFrom: idListSchema.default([]),
   guilds: z.record(z.string(), discordGuildSchema).default({}),
 });
 
@@ -61,6 +73,8 @@ const codexEngineSchema = z.object({
   model: z.string().optional(),
   effort: z.string().optional(),
   sandbox: z.enum(["read-only", "workspace-write", "danger-full-access"]).default("danger-full-access"),
+  // "untrusted" only exists for the app-server. A turn that has to run through `codex exec` fails with a message
+  // saying so: exec's nearest policy would run every command unasked in an unrestricted sandbox
   approvalPolicy: z.enum(["untrusted", "on-request", "never"]).default("never"),
   // One Codex process per conversation, which keeps its connection between messages; false starts one per message
   appServer: z.boolean().default(true),
@@ -104,7 +118,12 @@ const schedulerSchema = z.object({
   catchUpGraceMs: z.number().int().nonnegative().default(10 * 60 * 1000),
   minIntervalMs: z.number().int().positive().default(5 * 60 * 1000),
   maxJobsPerChat: z.number().int().positive().default(20),
-  timezone: z.string().optional(), // IANA name; defaults to the system timezone
+  // IANA name; defaults to the system timezone. Checked here: a name the system does not know ("Asia/Beijing")
+  // would only fail later, each time a task's time is shown
+  timezone: z
+    .string()
+    .refine(isTimezone, { message: 'not a timezone name the system knows; use an IANA name such as "Asia/Shanghai"' })
+    .optional(),
 });
 
 const jobsSchema = z.object({
@@ -167,7 +186,7 @@ const botAuthSchema = z.object({
   dmPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
   groupPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
   guildPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
-  allowFrom: z.array(z.string()).optional(),
+  allowFrom: idListSchema.optional(),
   groups: z.record(z.string(), telegramGroupSchema).optional(),
   guilds: z.record(z.string(), discordGuildSchema).optional(),
 });
@@ -184,7 +203,7 @@ const botSchema = z.object({
   dmPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
   groupPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
   guildPolicy: z.enum(["open", "pairing", "allowlist", "disabled"]).optional(),
-  allowFrom: z.array(z.string()).optional(),
+  allowFrom: idListSchema.optional(),
   groups: z.record(z.string(), z.union([z.boolean(), telegramGroupSchema])).optional(),
   guilds: z.record(z.string(), z.union([z.boolean(), discordGuildSchema])).optional(),
   auth: botAuthSchema.optional(),

@@ -7,6 +7,11 @@ export interface ContextUsage {
   limit?: number;
   /** tokens as a whole percentage of limit */
   percent?: number;
+  /**
+   * Past the limit, what the engine does about it. The limit is where that starts, not a wall: the turn that
+   * crosses it ends above 100%.
+   */
+  next?: "compact" | "new_conversation";
 }
 
 /**
@@ -18,13 +23,20 @@ export function sessionContextUsage(session: Session, limit?: number): ContextUs
   if (!usage?.contextTokens || usage.contextTokens <= 0 || usage.contextEngine !== session.activeEngine) return null;
   const tokens = usage.contextTokens;
   if (!limit || limit <= 0) return { tokens };
-  return { tokens, limit, percent: Math.round((tokens / limit) * 100) };
+  const usageNow: ContextUsage = { tokens, limit, percent: Math.round((tokens / limit) * 100) };
+  // Claude and Codex summarize their conversation before the next model call; Antigravity is given a new one
+  if (tokens >= limit) usageNow.next = session.activeEngine === "agy" ? "new_conversation" : "compact";
+  return usageNow;
 }
 
-/** "Context 25.6k / 150k · 17%", or "Context 25.6k" without a limit. */
+/**
+ * "Context 25.6k / 150k · 17%", or "Context 25.6k" without a limit. Past the limit it says what happens next, so
+ * that 103% does not read as something having gone wrong.
+ */
 export function formatContextUsage(usage: ContextUsage): string {
   if (usage.limit === undefined || usage.percent === undefined) return `Context ${formatTokens(usage.tokens)}`;
-  return `Context ${formatTokens(usage.tokens)} / ${formatTokens(usage.limit)} · ${usage.percent}%`;
+  const next = usage.next === "compact" ? " · compacts before the next reply" : usage.next === "new_conversation" ? " · continues in a new conversation" : "";
+  return `Context ${formatTokens(usage.tokens)} / ${formatTokens(usage.limit)} · ${usage.percent}%${next}`;
 }
 
 function formatTokens(n: number): string {

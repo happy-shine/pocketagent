@@ -8,7 +8,9 @@ net.setDefaultAutoSelectFamily(false);
 
 import { Command } from "commander";
 import pino from "pino";
-import { defaultConfigPath, loadConfig, resolveBots, resolveDataDir, syncPairingToConfig } from "./config/loader.js";
+import { configWarnings, defaultConfigPath, loadConfig, resolveBots, resolveDataDir, syncPairingToConfig } from "./config/loader.js";
+import { doctorReport, rotateLog } from "./cli/checks.js";
+import { withoutAgentSessionVars } from "./engines/env.js";
 import type { GatewayConfig } from "./config/types.js";
 import { Gateway } from "./gateway/gateway.js";
 import { PairingManager } from "./auth/pairing.js";
@@ -20,11 +22,13 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  statSync,
   unlinkSync,
   openSync,
   closeSync,
 } from "node:fs";
 import { resolve, join } from "node:path";
+import { homedir } from "node:os";
 
 const program = new Command();
 
@@ -38,7 +42,7 @@ function getDataDir(configPath?: string): string {
   try {
     return resolveDataDir(loadConfig(configPath));
   } catch {
-    return resolve(process.env.HOME ?? "~", ".pocketagent");
+    return resolve(homedir(), ".pocketagent");
   }
 }
 
@@ -72,6 +76,30 @@ function getRunningPid(dataDir: string): number | null {
   }
 }
 
+/** What is wrong with the config that the gateway starts with anyway; a bot without a token "starts" too. */
+function readConfigWarnings(configPath?: string): string[] {
+  try {
+    return configWarnings(readFileSync(configPath ?? defaultConfigPath(), "utf-8"));
+  } catch {
+    return [];
+  }
+}
+
+function printConfigWarnings(configPath?: string): void {
+  const warnings = readConfigWarnings(configPath);
+  if (warnings.length === 0) return;
+  console.log("");
+  for (const warning of warnings) console.log(`  ! ${warning}`);
+  console.log("");
+}
+
+/** Removes the lock only if it is this process's: a gateway started meanwhile must keep its own. */
+function releaseLock(lockPath: string): void {
+  try {
+    if (JSON.parse(readFileSync(lockPath, "utf-8")).pid === process.pid) unlinkSync(lockPath);
+  } catch {}
+}
+
 function printBanner(): void {
   console.log("");
   console.log("  🎒 PocketAgent v0.1.0");
@@ -80,22 +108,30 @@ function printBanner(): void {
   console.log("");
 }
 
-function checkEngineClis(config: GatewayConfig): void {
+function checkEngineClis(config: GatewayConfig): Array<{ name: string; binary: string; found: boolean; isDefault: boolean }> {
+  const defaultEngine = config.defaultEngine ?? config.engine ?? config.engines.default ?? "claude";
   const engines = [
-    { name: "Claude Code", binary: config.engines.claude.binary, flag: "--version" },
-    { name: "Codex CLI", binary: config.engines.codex.binary, flag: "--version" },
-    { name: "Antigravity (agy)", binary: config.engines.agy.binary, flag: "--help" },
-    { name: "Grok CLI", binary: config.engines.grok.binary, flag: "--version" },
+    { id: "claude", name: "Claude Code", binary: config.engines.claude.binary, flag: "--version" },
+    { id: "codex", name: "Codex CLI", binary: config.engines.codex.binary, flag: "--version" },
+    { id: "agy", name: "Antigravity", binary: config.engines.agy.binary, flag: "--help" },
+    { id: "grok", name: "Grok CLI", binary: config.engines.grok.binary, flag: "--version" },
   ];
+  return engines.map((eng) => ({
+    name: eng.name,
+    binary: eng.binary,
+    found: spawnSync(eng.binary, [eng.flag], { stdio: "pipe", timeout: 5000 }).status === 0,
+    isDefault: eng.id === defaultEngine,
+  }));
+}
 
-  for (const eng of engines) {
-    const res = spawnSync(eng.binary, [eng.flag], { stdio: "pipe", timeout: 3000 });
-    if (res.status === 0) {
-      console.log(`  ✓ ${eng.name} found (${eng.binary})`);
-    } else {
-      console.log(`  - ${eng.name} not found or inactive (${eng.binary})`);
-    }
-  }
+/** Whether something listens on the gateway's port, without sending it anything. */
+function portInUse(port: number): Promise<boolean> {
+  return new Promise((done) => {
+    const probe = net.createServer();
+    probe.once("error", () => done(true));
+    probe.once("listening", () => probe.close(() => done(false)));
+    probe.listen(port, "127.0.0.1");
+  });
 }
 
 async function startForeground(opts: { config?: string }): Promise<void> {
@@ -112,7 +148,14 @@ async function startForeground(opts: { config?: string }): Promise<void> {
 
   mkdirSync(dataDir, { recursive: true });
   const lockPath = join(dataDir, "gateway.lock");
-  writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+  try {
+    // Fails if the file is there: two `pa start` at the same moment both passed the check above
+    writeFileSync(lockPath, JSON.stringify({ pid: process.pid, startedAt: Date.now() }), { flag: "wx" });
+  } catch {
+    console.error(`Another gateway is starting (${lockPath} was just created). Check with 'pa status'.`);
+    process.exit(1);
+  }
+  printConfigWarnings(opts.config);
 
   const log = pino({
     level: config.gateway.logLevel,
@@ -136,7 +179,7 @@ async function startForeground(opts: { config?: string }): Promise<void> {
     } catch (err) {
       console.error("Error while shutting down:", err);
     }
-    try { unlinkSync(lockPath); } catch {}
+    releaseLock(lockPath);
     process.exit(exitCode);
   };
   const onSignal = () => {
@@ -146,6 +189,8 @@ async function startForeground(opts: { config?: string }): Promise<void> {
 
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  // A closed terminal: without this the process just dies, leaving its lock and its engine processes behind
+  if (process.platform !== "win32") process.on("SIGHUP", onSignal);
   // Whoever read the output is gone (a closed terminal, `| head`); the gateway goes on without it
   for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
   process.on("uncaughtException", (err) => {
@@ -195,8 +240,9 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
     return;
   }
 
+  let botCount = 0;
   try {
-    loadConfig(opts.config);
+    botCount = resolveBots(loadConfig(opts.config)).length;
   } catch (err) {
     console.error(`Failed to load config: ${err instanceof Error ? err.message : String(err)}`);
     process.exit(1);
@@ -205,6 +251,11 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
   const logDir = getLogDir(dataDir);
   const outLog = join(logDir, "gateway.log");
   const errLog = join(logDir, "gateway.err");
+  rotateLog(outLog);
+  rotateLog(errLog);
+  // What the failed start below quotes must be this start's output, not an old crash's
+  let errLogStart = 0;
+  try { errLogStart = statSync(errLog).size; } catch {}
 
   const out = openSync(outLog, "a");
   const err = openSync(errLog, "a");
@@ -215,7 +266,9 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
     {
       detached: true,
       stdio: ["ignore", out, err, "ipc"],
-      env: { ...process.env },
+      // Started from inside an agent's turn (asked to restart the gateway), this shell carries that session's
+      // identity, which every CLI the new gateway starts would inherit
+      env: withoutAgentSessionVars(),
     }
   );
 
@@ -247,6 +300,10 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
         console.log(`PocketAgent daemon started in background (PID: ${child.pid})`);
         console.log(`Dashboard: http://127.0.0.1:${port}`);
         console.log(`Logs: ${outLog}`);
+        if (botCount === 0) {
+          console.log("\n  ! No bots are configured yet. Add one in the dashboard or under bots: in the config file.");
+        }
+        printConfigWarnings(opts.config);
         resolve();
       }
     });
@@ -257,7 +314,7 @@ async function startDaemon(opts: { config?: string }): Promise<void> {
         clearTimeout(timer);
         console.error(`PocketAgent daemon failed to start (exit code: ${code}).`);
         if (existsSync(errLog)) {
-          const errContent = readFileSync(errLog, "utf-8").trim();
+          const errContent = readFileSync(errLog).subarray(errLogStart).toString("utf-8").trim();
           if (errContent) {
             const lines = errContent.split("\n");
             const lastLines = lines.slice(-10).join("\n");
@@ -293,6 +350,32 @@ async function stopDaemon(dataDir: string): Promise<boolean> {
 }
 
 async function restartDaemon(opts: { config?: string }): Promise<void> {
+  // An agent asked to restart the gateway runs this from inside one of its turns. Stopping the gateway ends that
+  // turn's processes, this command among them, before it gets to the start: the gateway stayed down. So the
+  // restart is handed to a process of its own, which the stop does not reach.
+  if (process.env.POCKETAGENT_SESSION_ID) {
+    // An agent's shell is started without the variables the bot tokens are read from. A gateway started from it
+    // would come back with no bots, and under other bot ids, so nothing is stopped.
+    const missing = readConfigWarnings(opts.config)
+      .map((warning) => /^Environment variable (\S+) is not set/.exec(warning)?.[1])
+      .filter((name): name is string => Boolean(name));
+    if (missing.length > 0) {
+      console.error(
+        `Not restarting: ${missing.join(", ")} ${missing.length === 1 ? "is" : "are"} not set in this shell (agents do not get the variables bot tokens are read from), ` +
+          "so the gateway would come back without its bots. Ask the user to run `pa restart` in their own terminal.",
+      );
+      process.exitCode = 1;
+      return;
+    }
+    const helper = spawn(process.argv[0], [process.argv[1], "restart", ...(opts.config ? ["-c", opts.config] : [])], {
+      detached: true,
+      stdio: "ignore",
+      env: withoutAgentSessionVars(),
+    });
+    helper.unref();
+    console.log("Restarting PocketAgent in the background; it is back in a few seconds. This turn ends with the restart.");
+    return;
+  }
   const dataDir = getDataDir(opts.config);
   const runningPid = getRunningPid(dataDir);
   if (runningPid) {
@@ -301,16 +384,30 @@ async function restartDaemon(opts: { config?: string }): Promise<void> {
   await startDaemon(opts);
 }
 
-function printStatus(configPath?: string): void {
+async function printStatus(configPath?: string): Promise<void> {
   const dataDir = getDataDir(configPath);
   const pid = getRunningPid(dataDir);
-  if (pid) {
-    let port = 18790;
-    try { port = loadConfig(configPath).gateway.port; } catch {}
-    console.log(`PocketAgent is active in background (PID: ${pid})`);
-    console.log(`Dashboard: http://127.0.0.1:${port}`);
-  } else {
+  if (!pid) {
     console.log("PocketAgent is not running");
+    return;
+  }
+  let port = 18790;
+  try { port = loadConfig(configPath).gateway.port; } catch {}
+  console.log(`PocketAgent is running (PID: ${pid})`);
+  console.log(`Dashboard: http://127.0.0.1:${port}`);
+  // A running process says little: a bot with a wrong token is "running" too
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/status`, { signal: AbortSignal.timeout(2000) });
+    const status = (await res.json()) as { bots?: Array<{ name: string; status: string; channel?: string; username?: string }> };
+    const bots = status.bots ?? [];
+    if (bots.length === 0) console.log("Bots: none configured");
+    for (const bot of bots) {
+      const online = bot.status === "online";
+      console.log(`  ${online ? "✓" : "✗"} ${bot.name}${bot.username ? ` (@${bot.username})` : ""}: ${online ? "connected" : "not connected"}`);
+    }
+    if (bots.some((bot) => bot.status !== "online")) console.log(`See ${join(dataDir, "logs", "gateway.log")} for why.`);
+  } catch {
+    console.log("The gateway does not answer on that port yet (still starting?).");
   }
 }
 
@@ -336,7 +433,7 @@ program
     const dataDir = getDataDir(opts.config);
 
     if (action === "status") {
-      printStatus(opts.config);
+      await printStatus(opts.config);
       return;
     }
 
@@ -356,6 +453,7 @@ program
     }
 
     console.error(`Unknown action: ${action}. Available actions: start, stop, restart, status`);
+    process.exitCode = 1;
   });
 
 program
@@ -379,34 +477,49 @@ program
   .command("status")
   .description("Check running status")
   .option("-c, --config <path>", "Path to config file")
-  .action((opts) => {
-    printStatus(opts.config);
+  .action(async (opts) => {
+    await printStatus(opts.config);
   });
 
 program
   .command("doctor")
   .description("Check health, installation and CLI engines")
   .option("-c, --config <path>", "Path to config file")
-  .action((opts) => {
+  .action(async (opts) => {
     printBanner();
     console.log("Running system & engine check...\n");
-    console.log(`  Node.js version: ${process.version}`);
 
-    try {
-      const config = loadConfig(opts.config);
-      console.log("  ✓ Config file parsed successfully\n");
-      console.log("Detecting CLI Engines:");
-      checkEngineClis(config);
-
-      console.log("\nConfigured Bots:");
-      const bots = resolveBots(config);
-      for (const b of bots) {
-        console.log(`  • ${b.name} (Default Engine: ${b.engine.toUpperCase()})`);
-      }
-    } catch (err) {
-      console.error(`  ✗ Failed to read config: ${err instanceof Error ? err.message : String(err)}`);
+    const configPath = opts.config ?? defaultConfigPath();
+    // Looking must not create anything: loadConfig writes a default config where there is none
+    if (!existsSync(configPath)) {
+      const report = doctorReport({ nodeVersion: process.version, configError: `${configPath} does not exist yet; \`pa start\` creates it`, configWarnings: [], engines: [], bots: [] });
+      console.log(report.lines.join("\n"));
+      process.exitCode = 1;
+      return;
     }
-    console.log("\nReady to run: `pocketagent start` or `pa start`");
+
+    let report;
+    try {
+      const config = loadConfig(configPath);
+      const pid = getRunningPid(resolveDataDir(config));
+      const taken = await portInUse(config.gateway.port);
+      report = doctorReport({
+        nodeVersion: process.version,
+        configWarnings: readConfigWarnings(configPath),
+        engines: checkEngineClis(config),
+        bots: resolveBots(config).map((bot) => ({ name: `${bot.name} (${bot.channel}, default engine ${bot.engine})`, hasToken: Boolean(bot.token || bot.discordToken) })),
+        port: { number: config.gateway.port, state: !taken ? "free" : pid ? "gateway" : "taken" },
+      });
+    } catch (err) {
+      report = doctorReport({ nodeVersion: process.version, configError: err instanceof Error ? err.message : String(err), configWarnings: [], engines: [], bots: [] });
+    }
+    console.log(report.lines.join("\n"));
+    if (report.problems === 0) {
+      console.log("\nAll good. Start with `pa start`.");
+    } else {
+      console.log(`\n${report.problems} problem${report.problems === 1 ? "" : "s"} to fix first (marked ✗).`);
+      process.exitCode = 1;
+    }
   });
 
 program
@@ -416,21 +529,60 @@ program
   .argument("[code]", "Pairing code to approve")
   .option("-c, --config <path>", "Path to config file")
   .option("-b, --bot <name>", "Bot name")
-  .action((action, code, opts) => {
+  .action(async (action, code, opts) => {
     const dataDir = getDataDir(opts.config);
     const config = loadConfig(opts.config);
     const bots = resolveBots(config);
     const targetBots = opts.bot ? bots.filter((b) => b.name === opts.bot) : bots;
     if (targetBots.length === 0) {
-      console.error("No matching bot found");
+      console.error(opts.bot ? `No bot named "${opts.bot}". Bots: ${bots.map((b) => b.name).join(", ") || "none"}` : "No bots are configured");
+      process.exitCode = 1;
+      return;
+    }
+    if (action !== "list" && action !== "approve") {
+      console.error(`Unknown action: ${action}. Use \`pa pairing list\` or \`pa pairing approve <code>\`.`);
+      process.exitCode = 1;
       return;
     }
 
     if (action === "approve") {
       if (!code) {
         console.error("Provide a pairing code to approve: `pocketagent pairing approve <code>`");
+        process.exitCode = 1;
         return;
       }
+      // A running gateway does it itself: the approval applies at once and the chat is told. Without -b only,
+      // as the gateway looks the code up across all bots.
+      if (!opts.bot && getRunningPid(dataDir)) {
+        try {
+          const res = await fetch(`http://127.0.0.1:${config.gateway.port}/api/pairings/approve`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ code }),
+            signal: AbortSignal.timeout(5000),
+          });
+          const answer = (await res.json()) as { ok?: boolean; senderId?: string; botName?: string; error?: string };
+          if (answer.ok) {
+            console.log(`Approved pairing code ${code} for user ${answer.senderId} (bot: ${answer.botName})`);
+            return;
+          }
+          if (res.status === 400) {
+            console.error(`Pairing code ${code} not found or already approved/expired.`);
+            process.exitCode = 1;
+            return;
+          }
+        } catch (err) {
+          // No answer in time is not "no gateway": it may have taken the code already, and the files below would
+          // then say it does not exist
+          if (err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError")) {
+            console.error(`The gateway did not answer in time. The code may have been approved all the same: check with \`pa pairing list\`.`);
+            process.exitCode = 1;
+            return;
+          }
+          // The gateway cannot be reached; the files below are what it reads when it can
+        }
+      }
+
       let approvedBotName: string | undefined;
       let approvedSenderId: string | undefined;
       let approvedChatId: string | undefined;
@@ -450,19 +602,19 @@ program
             writeFileSync(allowPath, JSON.stringify({ allowFrom: list }, null, 2));
           }
 
-          if (result.chatId && result.chatId !== result.senderId) {
+          if (result.groupId) {
             const groupsPath = join(dataDir, "credentials", bot.botId, "telegram-groups.json");
             let groups: Record<string, { enabled: boolean; allowFrom?: string[] }> = {};
             if (existsSync(groupsPath)) {
               try { groups = JSON.parse(readFileSync(groupsPath, "utf-8")).groups ?? {}; } catch {}
             }
-            groups[result.chatId] = { enabled: true };
+            groups[result.groupId] = { enabled: true };
             writeFileSync(groupsPath, JSON.stringify({ groups }, null, 2));
           }
 
           approvedBotName = bot.name;
           approvedSenderId = result.senderId;
-          approvedChatId = result.chatId;
+          approvedChatId = result.groupId;
           break;
         }
       }
@@ -476,6 +628,7 @@ program
         }
       } else {
         console.error(`Pairing code ${code} not found or already approved/expired.`);
+        process.exitCode = 1;
       }
       return;
     }
@@ -494,7 +647,10 @@ program
     } else {
       console.log("Pending pairing requests:");
       for (const { botName, p } of allPending) {
-        console.log(`  • [${botName}] Code: ${p.code} | User: ${p.senderName} (${p.senderId}) | Channel: ${p.channelType}`);
+        // Approving also opens the chat the code was asked for in, so say which one that is
+        const where = p.chatId && p.chatId !== p.senderId ? ` | Chat: ${p.chatId}` : "";
+        const minutes = Math.max(0, Math.round((p.expiresAt - Date.now()) / 60_000));
+        console.log(`  • [${botName}] Code: ${p.code} | User: ${p.senderName} (${p.senderId}) | Channel: ${p.channelType}${where} | expires in ${minutes} min`);
       }
     }
   });

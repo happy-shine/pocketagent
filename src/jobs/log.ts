@@ -19,6 +19,15 @@ function readTailBytes(path: string, maxBytes: number): string {
   return buf.toString("utf-8");
 }
 
+/** Bytes written to a log so far; 0 when there is none or it cannot be read. */
+export function logSize(path: string): number {
+  try {
+    return statSync(path).size;
+  } catch {
+    return 0;
+  }
+}
+
 /**
  * The output as a terminal would show it: progress bars redraw a line with carriage returns, so only the
  * text after the last `\r` of each line is kept, and color codes are dropped.

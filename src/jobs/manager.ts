@@ -3,14 +3,33 @@ import { randomBytes } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import type { Logger } from "pino";
+import { engineEnv } from "../engines/env.js";
 import { startedAfter } from "../util/process.js";
-import { readLastLogLine, readLogTail } from "./log.js";
+import { logSize, readLastLogLine, readLogTail } from "./log.js";
 import type { JobStore } from "./store.js";
-import { isJobActive, type BackgroundJob, type JobCallbackState, type JobInput, type JobSettings, type JobStatus } from "./types.js";
+import {
+  isJobActive,
+  type BackgroundJob,
+  type JobCallbackState,
+  type JobCancelSource,
+  type JobInput,
+  type JobSettings,
+  type JobStatus,
+  type JobStopReason,
+} from "./types.js";
 
 const MAX_COMMAND_CHARS = 20_000;
 const MAX_TITLE_CHARS = 80;
 const KILL_GRACE_MS = 5000;
+// A runaway command would otherwise write until the disk is full
+export const MAX_LOG_BYTES = 1024 ** 3;
+// The time between two checks counts as running time up to this many poll intervals: after a longer gap the
+// machine was asleep, and the job with it
+const MAX_ACTIVE_GAP_POLLS = 5;
+// How often the running time is saved while nothing else about the jobs changes
+const ACTIVE_SAVE_MS = 60_000;
+// Waits before a result that could not be handed over is tried again; after the last one it counts as failed
+const CALLBACK_RETRY_DELAYS_MS = [60_000, 5 * 60_000, 30 * 60_000];
 const SHELL = existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
 
 /** Called when a job reaches a final state; resolves to whether its conversation was told. */
@@ -21,6 +40,8 @@ export interface JobManagerOptions {
   log: Logger;
   getSettings: () => JobSettings;
   onFinish: JobFinishHandler;
+  // Log size at which a job is stopped; MAX_LOG_BYTES unless given
+  maxLogBytes?: number;
 }
 
 function pidAlive(pid: number): boolean {
@@ -49,6 +70,21 @@ function groupAlive(pid: number): boolean {
   }
 }
 
+/** How a job ends that the gateway stopped. To its chat, one stopped for its output failed like any other. */
+function stoppedStatus(reason: JobStopReason): JobStatus {
+  return reason === "output-limit" ? "failed" : reason;
+}
+
+function formatSize(bytes: number): string {
+  const units = ["bytes", "KiB", "MiB", "GiB"];
+  let unit = 0;
+  while (bytes >= 1024 && unit < units.length - 1) {
+    bytes /= 1024;
+    unit += 1;
+  }
+  return `${Math.round(bytes * 10) / 10} ${units[unit]}`;
+}
+
 /**
  * Runs long shell commands for the agent, outside its turn. Each job is a detached process group that writes
  * its output to a log file and its exit code to a file of its own, so a job keeps running across gateway
@@ -63,6 +99,13 @@ export class JobManager {
   private log: Logger;
   // Jobs whose result is being reported right now
   private notifying = new Set<string>();
+  // When a result that could not be handed over is tried next, by job id
+  private callbackRetryAt = new Map<string, number>();
+  // Jobs whose shell this process has seen running. Only for those is a process group with the shell's number
+  // known to be the job's: after a reboot the number may belong to anything.
+  private seenAlive = new Set<string>();
+  private lastTickAt = Date.now();
+  private lastActiveSaveAt = Date.now();
 
   constructor(private opts: JobManagerOptions) {
     this.log = opts.log.child({ module: "jobs" });
@@ -73,10 +116,14 @@ export class JobManager {
 
   start(): void {
     this.started = true;
+    const now = Date.now();
+    this.lastTickAt = now;
     for (const job of this.jobs.values()) {
       // Jobs that kept running while the gateway was down, or ended meanwhile
       if (job.status === "running") {
         this.disownReusedPid(job);
+        // How long the gateway was down is not known to have been running time; it counts like one long gap
+        this.countActiveTime(job, (job.startedAt ?? now) + (job.activeMs ?? 0), now);
         // Stopped just before the gateway went down: finish the job off
         if (job.stopReason) this.terminate(job, job.stopReason);
         this.check(job);
@@ -91,6 +138,7 @@ export class JobManager {
 
   /** Stops watching. Running jobs keep going and are picked up again on the next start. */
   stop(): void {
+    if (this.started && this.list({ activeOnly: true }).some((j) => j.status === "running")) this.persist();
     this.started = false;
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
@@ -100,11 +148,19 @@ export class JobManager {
     this.pump();
   }
 
-  /** Reports results that could not be reported before, because the bot was not connected. */
+  /**
+   * Reports results that could not be reported before, because the bot was not connected. That includes the
+   * ones given up on meanwhile: the bot coming back is the chance they were waiting for.
+   */
   retryPending(botId: string): void {
     if (!this.started) return;
     for (const job of this.list({ botId })) {
-      if (!isJobActive(job) && job.callback === "pending") this.notify(job);
+      if (isJobActive(job)) continue;
+      const gaveUp = job.callback === "failed" && (job.callbackAttempts ?? 0) > CALLBACK_RETRY_DELAYS_MS.length;
+      if (job.callback !== "pending" && !gaveUp) continue;
+      job.callback = "pending";
+      job.callbackAttempts = 0;
+      this.notify(job);
     }
   }
 
@@ -203,18 +259,24 @@ export class JobManager {
     return { job };
   }
 
-  /** Stops a job. A queued one is dropped; a running one is terminated and reaches "cancelled" once it exits. */
-  cancel(id: string, by?: string): { ok: boolean; error?: string; job?: BackgroundJob } {
+  /**
+   * Stops a job. A queued one is dropped; a running one is terminated and reaches "cancelled" once it exits.
+   * `by` names whoever stopped it and `via` says where from.
+   */
+  cancel(id: string, by?: string, via?: JobCancelSource): { ok: boolean; error?: string; job?: BackgroundJob } {
     const job = this.jobs.get(id);
     if (!job) return { ok: false, error: "Job not found" };
     if (!isJobActive(job)) return { ok: false, error: `Job #${job.seq} already finished (${job.status})`, job };
 
     job.cancelledBy = by;
+    job.cancelledVia = via;
     if (job.status === "queued") {
       job.status = "cancelled";
       job.finishedAt = Date.now();
-      job.callback = "skipped";
+      // Whoever stopped it in the chat saw the confirmation there; a stop from the dashboard is news to the chat
+      job.callback = via === "dashboard" ? "pending" : "skipped";
       this.persist();
+      if (job.callback === "pending" && this.started) this.notify(job);
       return { ok: true, job };
     }
     this.terminate(job, "cancelled");
@@ -227,56 +289,94 @@ export class JobManager {
     if (!job) return { ok: false, error: "Job not found" };
     if (isJobActive(job)) return { ok: false, error: `Job #${job.seq} is still ${job.status}; stop it first` };
     this.jobs.delete(id);
+    this.callbackRetryAt.delete(id);
     this.deleteFiles(id);
     this.persist();
     return { ok: true };
   }
 
+  /** Runs on a timer, where an error would end the gateway as an uncaught exception: one job's trouble stays its own. */
   private tick(): void {
     if (!this.started) return;
     const now = Date.now();
-    const defaultTimeout = this.opts.getSettings().defaultTimeoutMs;
-    for (const job of this.list({ activeOnly: true })) {
-      if (job.status !== "running") continue;
-      if (!job.stopReason && job.startedAt && now - job.startedAt > (job.timeoutMs ?? defaultTimeout)) {
-        this.terminate(job, "timeout");
+    const since = this.lastTickAt;
+    this.lastTickAt = now;
+    const settings = this.opts.getSettings();
+    let running = false;
+    for (const job of this.list()) {
+      try {
+        if (job.status === "running") {
+          running = true;
+          this.countActiveTime(job, since, now);
+          if (!job.stopReason && (job.activeMs ?? 0) > (job.timeoutMs ?? settings.defaultTimeoutMs)) {
+            this.terminate(job, "timeout");
+          }
+          if (!job.stopReason && logSize(this.opts.store.logPath(job.id)) > this.maxLogBytes()) {
+            this.terminate(job, "output-limit");
+          }
+          this.check(job);
+        } else if (!isJobActive(job) && job.callback === "pending" && (this.callbackRetryAt.get(job.id) ?? 0) <= now) {
+          this.notify(job);
+        }
+      } catch (err) {
+        this.log.error({ error: err instanceof Error ? err.message : String(err), jobId: job.id }, "Could not check a background job");
       }
-      this.check(job);
     }
-    this.pump();
+    try {
+      this.pump();
+    } catch (err) {
+      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "Could not start queued background jobs");
+    }
+    if (running && now - this.lastActiveSaveAt >= ACTIVE_SAVE_MS) this.persist();
+  }
+
+  private maxLogBytes(): number {
+    return this.opts.maxLogBytes ?? MAX_LOG_BYTES;
+  }
+
+  /**
+   * Adds the time since the last check to what a job's time limit counts. A gap far longer than the checks are
+   * apart means the machine slept through it (a laptop closed overnight), which must not use up the limit.
+   */
+  private countActiveTime(job: BackgroundJob, since: number, now: number): void {
+    const gap = now - Math.max(since, job.startedAt ?? now);
+    const maxGap = MAX_ACTIVE_GAP_POLLS * this.opts.getSettings().pollIntervalMs;
+    job.activeMs = (job.activeMs ?? 0) + Math.max(0, Math.min(gap, maxGap));
   }
 
   private pump(): void {
     if (!this.started) return;
     const settings = this.opts.getSettings();
     if (!settings.enabled) return;
-    let running = this.list().filter((j) => j.status === "running");
     for (const job of this.list().filter((j) => j.status === "queued")) {
       // Started already by a nested pump(), if the job before it ended at once
       if (job.status !== "queued") continue;
+      // Counted afresh for every job: one that could not start has ended, and a nested pump() gave its slot away
+      const running = [...this.jobs.values()].filter((j) => j.status === "running");
       if (running.length >= settings.maxConcurrent) break;
       if (running.filter((j) => j.botId === job.botId && j.chatId === job.chatId).length >= settings.maxPerChat) continue;
       this.launch(job);
-      running = [...running, job];
     }
   }
 
   private launch(job: BackgroundJob): void {
-    const logPath = this.opts.store.logPath(job.id);
     const exitPath = this.opts.store.exitCodePath(job.id);
-    mkdirSync(this.opts.store.logsDir, { recursive: true });
-    rmSync(exitPath, { force: true });
-
     job.status = "running";
     job.startedAt = Date.now();
-    const out = openSync(logPath, "a");
+    job.activeMs = 0;
+    let out: number | undefined;
     try {
+      // On a full or read-only disk these fail, and the job with them, instead of the gateway
+      mkdirSync(this.opts.store.logsDir, { recursive: true });
+      rmSync(exitPath, { force: true });
+      out = openSync(this.opts.store.logPath(job.id), "a");
       // The wrapper records the exit code in a file, so it can be read even after a gateway restart
       const child = spawn(SHELL, ["-c", `"${SHELL}" -c "$1"; echo $? > "$2"`, "pocketagent-job", job.command, exitPath], {
         cwd: job.cwd,
         detached: true,
         stdio: ["ignore", out, out],
-        env: { ...process.env, POCKETAGENT_JOB_ID: job.id },
+        // Without the variables the bots' tokens are read from: the command is the agent's, as is what it prints
+        env: engineEnv({ POCKETAGENT_JOB_ID: job.id }),
       });
       job.pid = child.pid;
       child.on("exit", () => this.check(job));
@@ -289,8 +389,9 @@ export class JobManager {
     } catch (err) {
       job.error = err instanceof Error ? err.message : String(err);
     } finally {
-      closeSync(out);
+      if (out !== undefined) closeSync(out);
     }
+    if (job.pid) this.seenAlive.add(job.id);
     this.log.info({ jobId: job.id, pid: job.pid }, "Background job started");
     this.persist();
     if (!job.pid) {
@@ -307,7 +408,7 @@ export class JobManager {
     }
   }
 
-  private terminate(job: BackgroundJob, reason: "cancelled" | "timeout"): void {
+  private terminate(job: BackgroundJob, reason: JobStopReason): void {
     this.disownReusedPid(job);
     job.stopReason = reason;
     this.persist();
@@ -326,27 +427,45 @@ export class JobManager {
     if (!this.started || job.status !== "running") return;
     // The shell ends on the first signal; what it started may take longer, or ignore it until the SIGKILL
     if (job.stopReason && job.pid && groupAlive(job.pid)) return;
-    const exitPath = this.opts.store.exitCodePath(job.id);
-    if (existsSync(exitPath)) {
-      const code = Number.parseInt(readFileSync(exitPath, "utf-8").trim(), 10);
-      if (Number.isInteger(code)) {
-        // An exit forced by the gateway still counts as stopped, whatever code the shell reported
-        this.finish(job, job.stopReason ?? (code === 0 ? "succeeded" : "failed"), code);
-        return;
-      }
+    const stopped = job.stopReason ? stoppedStatus(job.stopReason) : undefined;
+    const code = this.readExitCode(job.id);
+    if (code !== undefined) {
+      // An exit forced by the gateway still counts as stopped, whatever code the shell reported
+      this.finish(job, stopped ?? (code === 0 ? "succeeded" : "failed"), code);
+      return;
     }
-    if (job.pid && pidAlive(job.pid)) return;
-    this.finish(job, job.stopReason ?? "lost");
+    if (job.pid && pidAlive(job.pid)) {
+      this.seenAlive.add(job.id);
+      return;
+    }
+    // Only the shell is gone (killed by hand, say): its command runs on, though no exit code will come of it.
+    // Calling the job lost now would leave that command running with nobody watching; its time limit still holds.
+    if (job.pid && this.seenAlive.has(job.id) && groupAlive(job.pid)) return;
+    this.finish(job, stopped ?? "lost");
+  }
+
+  /** The exit code the job's shell wrote down, if it got that far. */
+  private readExitCode(id: string): number | undefined {
+    try {
+      const code = Number.parseInt(readFileSync(this.opts.store.exitCodePath(id), "utf-8").trim(), 10);
+      return Number.isInteger(code) ? code : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private finish(job: BackgroundJob, status: JobStatus, exitCode?: number): void {
     if (!isJobActive(job)) return;
+    this.seenAlive.delete(job.id);
     job.status = status;
     job.exitCode = exitCode;
     job.finishedAt = Date.now();
     if (status === "failed" && exitCode !== undefined) job.error = `Exited with code ${exitCode}`;
     if (status === "timeout") {
       job.error = `Stopped after reaching its time limit of ${Math.round((job.timeoutMs ?? this.opts.getSettings().defaultTimeoutMs) / 60_000)} min`;
+    }
+    if (status === "failed" && job.stopReason === "output-limit") {
+      job.error = `Stopped after writing more than ${formatSize(this.maxLogBytes())} of output`;
     }
     if (status === "lost") job.error = "The process ended without reporting an exit code (killed outside the gateway?)";
     job.callback = "pending";
@@ -373,8 +492,27 @@ export class JobManager {
       })
       .finally(() => {
         this.notifying.delete(job.id);
+        if (job.callback === "pending" && this.jobs.get(job.id) === job) this.scheduleCallbackRetry(job);
+        else this.callbackRetryAt.delete(job.id);
         this.persist();
       });
+  }
+
+  /**
+   * A result that could not be handed over (the chat platform was unreachable, the bot not connected) is tried
+   * again from tick(), each time after a longer wait, and counts as failed once the waits are used up.
+   */
+  private scheduleCallbackRetry(job: BackgroundJob): void {
+    const attempts = (job.callbackAttempts ?? 0) + 1;
+    job.callbackAttempts = attempts;
+    const delay = CALLBACK_RETRY_DELAYS_MS[attempts - 1];
+    if (delay === undefined) {
+      job.callback = "failed";
+      this.callbackRetryAt.delete(job.id);
+      this.log.warn({ jobId: job.id, attempts }, "Giving up on reporting a background job's result");
+      return;
+    }
+    this.callbackRetryAt.set(job.id, Date.now() + delay);
   }
 
   /** Keeps every active job plus the most recent finished ones. */
@@ -397,6 +535,7 @@ export class JobManager {
    * full disk (a job's own log may have filled it) must not take every bot down. The state stays in memory.
    */
   private persist(): void {
+    this.lastActiveSaveAt = Date.now();
     try {
       this.opts.store.save({ seqs: this.seqs, jobs: [...this.jobs.values()] });
     } catch (err) {

@@ -1,7 +1,9 @@
+import type { Logger } from "pino";
 import type { ChannelAdapter } from "../channels/types.js";
+import { keepEnd } from "../channels/telegram/formatter.js";
 import { formatTelegramReply } from "../channels/telegram/rich.js";
 import { appendText } from "../engines/text-blocks.js";
-import { isNetworkError } from "../util/net-error.js";
+import { isNetworkError, partlySent } from "../util/net-error.js";
 
 const TICK_INTERVAL = 3000;
 const FLUSH_MIN = 3000;
@@ -21,6 +23,8 @@ const DISCORD_IDLE_INTERVAL = 2500;
 const TYPING_INTERVAL = 8000;
 // How much of a reply being written fits on a card, with room for markup
 const CARD_CHARS = { telegram: 3500, other: 1700 };
+// What one Telegram message holds
+const TELEGRAM_CHARS = 4096;
 const SILENT_MARK = "[SILENT]";
 
 // Turns shown per chat right now: they share its rate limits
@@ -79,6 +83,11 @@ function tail(text: string, max: number): string {
   return `…\n${inCode ? "```\n" : ""}${text.slice(from)}`;
 }
 
+/** A reply still being written may stop inside a code block, whose lines would be read as Markdown if left open. */
+function closeCode(text: string): string {
+  return (text.match(/```/g)?.length ?? 0) % 2 === 1 ? `${text}\n\`\`\`` : text;
+}
+
 function randomVerb(): string {
   return SPINNER_VERBS[Math.floor(Math.random() * SPINNER_VERBS.length)];
 }
@@ -88,6 +97,7 @@ export interface ProgressOptions {
   stream?: boolean;
   // Send replies a normal Telegram message cannot show as rich messages (on by default)
   rich?: boolean;
+  log?: Logger;
 }
 
 /**
@@ -123,6 +133,8 @@ export class ProgressTracker {
   private interimQueue: Promise<void> = Promise.resolve();
   private interimIds: string[] = [];
   private interimPosts = 0;
+  // Interim text that could not be posted; it goes out with the final reply instead
+  private unsentInterim: string[] = [];
   // Set while an interim message is posted, so the progress message is not sent or edited in between
   private holdProgress = false;
   private lastInterim = "";
@@ -130,6 +142,7 @@ export class ProgressTracker {
   private lastInterimIds: string[] = [];
   private stream: boolean;
   private rich: boolean;
+  private log?: Logger;
   // Set while the chat shows the turn as a draft instead of a card
   private draftId?: number;
   // Text of the reply so far, and the part of its last block that the engine may still take back
@@ -147,6 +160,7 @@ export class ProgressTracker {
     this.replyToMessageId = replyToMessageId;
     this.stream = opts.stream ?? true;
     this.rich = opts.rich ?? true;
+    this.log = opts.log;
   }
 
   start(): void {
@@ -298,9 +312,21 @@ export class ProgressTracker {
     const text = this.interimBlocks.join("\n\n").trim();
     this.interimBlocks = [];
     if (text) {
-      this.interimQueue = this.interimQueue.then(() => this.sendInterim(text)).catch(() => {});
+      this.interimQueue = this.interimQueue.then(() => this.sendInterim(text)).catch((err: unknown) => {
+        // The caller no longer has this text. Of one that went out in several messages, those that arrived belong
+        // to the turn, and only the rest is owed (all of it where the adapter cannot say what the rest is).
+        const partial = partlySent(err);
+        if (partial) this.interimIds.push(...partial.sentIds);
+        this.unsentInterim.push(partial?.unsentText ?? text);
+        this.log?.warn({ error: err, chatId: this.chatId }, "Could not post interim text, keeping it for the final reply");
+      });
     }
     return this.interimQueue;
+  }
+
+  /** `text` after the interim text that never reached the chat, which is then no longer waiting. */
+  private withUnsentInterim(text: string): string {
+    return [...this.unsentInterim.splice(0), text].filter((t) => t.trim()).join("\n\n");
   }
 
   /** Whether any interim text was handed over to be posted this turn. */
@@ -335,7 +361,6 @@ export class ProgressTracker {
     this.holdProgress = true;
     try {
       await this.flushInFlight;
-      this.lastInterim = text;
       const message = {
         chatId: this.chatId,
         replyToMessageId: this.replyToMessageId,
@@ -346,6 +371,7 @@ export class ProgressTracker {
       const ids = (this.channel.sendMessages ? await this.channel.sendMessages(message) : [await this.channel.send(message)])
         .filter(Boolean);
       this.interimIds.push(...ids);
+      this.lastInterim = text;
       this.lastInterimIds = ids;
       // The next update posts the progress message again, below the interim text
       await this.repostBelow();
@@ -384,12 +410,22 @@ export class ProgressTracker {
     await this.flushInterim();
     await this.settle();
     let posted: string[] = [];
-    if (!text) {
+    if (this.unsentInterim.length) {
+      text = this.withUnsentInterim(text);
+    } else if (!text) {
       text = this.lastInterim;
       posted = this.lastInterimIds;
     }
-    if (text) await this.sendInterim(text, false);
     if (text) {
+      try {
+        await this.sendInterim(text, false);
+      } catch (err) {
+        // Nothing but the sound is missing when the text is in the chat already
+        if (posted.length === 0) throw err;
+        this.log?.warn({ error: err, chatId: this.chatId }, "Could not post the closing text again with a sound; it stays as it was posted");
+        for (const id of partlySent(err)?.sentIds ?? []) await this.channel.deleteMessage?.(this.chatId, id).catch(() => {});
+        posted = [];
+      }
       for (const id of posted) await this.channel.deleteMessage?.(this.chatId, id).catch(() => {});
     }
     await this.removeCard();
@@ -416,6 +452,7 @@ export class ProgressTracker {
     await this.flushInterim();
     await this.settle();
 
+    finalText = this.withUnsentInterim(finalText);
     const { mention } = opts;
     const footer = opts.footer?.replace(/\s+/g, " ").trim();
     const content = this.channel.type === "telegram"
@@ -460,7 +497,7 @@ export class ProgressTracker {
       const status = reply && this.writing ? "" : this.statusLines(reply ? 0 : 3).join("\n");
       const shown = `${reply}\n${status}`;
       if (shown === this.lastShown && Date.now() - this.lastFlush < DRAFT_KEEPALIVE) return;
-      const content = reply ? this.format(reply) : { text: "" };
+      const content = reply ? this.format(closeCode(reply)) : { text: "" };
       if (status) {
         const html = escapeHtml(status);
         content.text += reply ? `\n\n${html}` : html;
@@ -520,15 +557,14 @@ export class ProgressTracker {
 
     const telegram = this.channel.type === "telegram";
     const end = this.writing ? "▍" : `\n\n${this.statusLines(0, glyph).join("\n")}`;
-    const part = tail(reply, telegram ? CARD_CHARS.telegram : CARD_CHARS.other);
-    if (!telegram) {
-      const openCode = (part.match(/```/g)?.length ?? 0) % 2 === 1;
-      return { text: `${part}${openCode ? "\n```" : ""}${end}` };
-    }
+    const part = closeCode(tail(reply, telegram ? CARD_CHARS.telegram : CARD_CHARS.other));
+    if (!telegram) return { text: `${part}${end}` };
     const { text, plainFallback } = formatTelegramReply(part);
-    const plain = `${plainFallback}${end}`;
-    if (text.length > 4000) return { text: plain };
-    return { text: `${text}${escapeHtml(end)}`, parseMode: "HTML", plainFallback: plain };
+    // Markup and the padding of table rows can make the card longer than a message, which would then be split
+    const plain = keepEnd(`${plainFallback}${end}`, TELEGRAM_CHARS);
+    const html = `${text}${escapeHtml(end)}`;
+    if (html.length > TELEGRAM_CHARS) return { text: plain };
+    return { text: html, parseMode: "HTML", plainFallback: plain };
   }
 
   /** The last steps taken and the current one with its duration, or a moving glyph on a card that is edited rarely. */

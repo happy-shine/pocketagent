@@ -83,26 +83,44 @@ export function parseScheduleInput(
   return { error: "Missing schedule: provide `cron` (e.g. \"0 8 * * *\") or `at` (ISO 8601 time)" };
 }
 
-const NAIVE_DATETIME_RE = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?)?$/;
-// A time that says where it is: "Z" or an offset like +08:00
-const ZONED_DATETIME_RE = /(?:Z|[+-]\d{2}(?::?\d{2})?)$/i;
+// A date, then optionally a time, then (only after a time) where that time is: "Z" or an offset like +08:00, +0800
+// or +08. Read by hand rather than with Date.parse, which takes "2026-10" for a date and rejects "+08".
+const DATETIME_RE =
+  /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?\s*(Z|[+-]\d{2}(?::?\d{2})?)?)?$/i;
 
 /**
  * Parses an ISO 8601 time; a wall-clock time without offset ("2026-10-04 09:00") is read in `tz`, and a date alone as
- * its midnight. NaN for times that do not exist, such as 31 February.
+ * its midnight. NaN for times that do not exist, such as 31 February. A wall-clock time skipped when the clocks go
+ * forward (02:30 on that night) is moved forward by the hour skipped, to 03:30, as cron schedules do.
  */
 export function parseDateTime(text: string, tz: string): number {
-  const m = NAIVE_DATETIME_RE.exec(text.trim());
-  // Anything else without an offset would be read in the machine's timezone rather than `tz`
-  if (!m) return ZONED_DATETIME_RE.test(text.trim()) ? Date.parse(text) : NaN;
-  const [y, mo, d, h, mi, sec] = m.slice(1).map((v) => Number(v ?? 0));
+  // Anything else would be read in the machine's timezone rather than `tz`
+  const m = DATETIME_RE.exec(text.trim());
+  // Another notation that names its own zone ("Sat, 31 Jan 2026 15:00:00 +0000") means one moment wherever it is read
+  if (!m) return /(?:\bGMT|\bUTC|\bZ|[+-]\d{2}:?\d{2})\)?\s*$/i.test(text.trim()) ? Date.parse(text.trim()) : NaN;
+  const [y, mo, d, h, mi, sec] = m.slice(1, 7).map((v) => Number(v ?? 0));
+  const ms = m[7] ? Math.floor(Number(`0.${m[7]}`) * 1000) : 0;
   const asUtc = Date.UTC(y, mo - 1, d, h, mi, sec);
   // Date.UTC rolls 02-31 over to 3 March and 25:00 to the next day
   const check = new Date(asUtc);
   if (check.getUTCMonth() !== mo - 1 || check.getUTCDate() !== d || check.getUTCHours() !== h || mi > 59 || sec > 59) return NaN;
+
+  const zone = m[8];
+  if (zone) {
+    if (zone.toUpperCase() === "Z") return asUtc + ms;
+    const hours = Number(zone.slice(1, 3));
+    const minutes = Number(zone.slice(-2)) * (zone.length > 3 ? 1 : 0);
+    if (hours > 23 || minutes > 59) return NaN;
+    return asUtc + ms - (zone[0] === "-" ? -1 : 1) * (hours * 60 + minutes) * 60_000;
+  }
+
   // Second pass corrects the offset when the first guess lands on the other side of a DST change
   const guess = asUtc - tzOffsetMs(asUtc, tz);
-  return asUtc - tzOffsetMs(guess, tz);
+  const exact = asUtc - tzOffsetMs(guess, tz);
+  // Reads back differently only for a time the clocks skipped; of the two readings the earlier one would fire an
+  // hour before the time asked for
+  if (exact + tzOffsetMs(exact, tz) !== asUtc) return Math.max(guess, exact) + ms;
+  return exact + ms;
 }
 
 function wallClockParts(ts: number, tz: string): Record<string, number> {
@@ -128,8 +146,14 @@ function tzOffsetMs(ts: number, tz: string): number {
   return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - (ts - (((ts % 1000) + 1000) % 1000));
 }
 
+/** Falls back to the system timezone for a zone name the system does not know, rather than failing the view. */
 export function formatTime(ts: number, tz: string): string {
-  const p = wallClockParts(ts, tz);
+  let p: Record<string, number>;
+  try {
+    p = wallClockParts(ts, tz);
+  } catch {
+    p = wallClockParts(ts, systemTimezone());
+  }
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${p.year}-${pad(p.month)}-${pad(p.day)} ${pad(p.hour)}:${pad(p.minute)}`;
 }
@@ -164,13 +188,18 @@ export function buildCronPrompt(job: CronJob, run: CronRunContext, displayTz: st
   ].join("\n");
 }
 
+/**
+ * Whether a scheduled run's result asks to post nothing: it is the silent token, or ends with it ("Nothing new
+ * today. [SILENT]", which models write often). A report that only mentions the token on its way is posted.
+ */
 export function isSilentOutput(output: string): boolean {
-  return output.includes(SILENT_TOKEN);
+  // Models also wrap the token in code or bold marks, or put a full stop after it
+  return output.replace(/[\s`*_.。]+$/u, "").endsWith(SILENT_TOKEN);
 }
 
 /**
  * Whether a chat turn's final text asks to post nothing: it is the silent token, or ends with it on a line of
- * its own. Stricter than isSilentOutput, since a chat reply may well mention the token in passing.
+ * its own. Stricter than isSilentOutput, since a chat reply may well end a sentence with the token.
  */
 export function isSilentReply(output: string): boolean {
   const lines = output.trim().split("\n");

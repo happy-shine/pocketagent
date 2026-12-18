@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { createWriteStream, existsSync, mkdirSync, rmSync } from "node:fs";
 import { basename } from "node:path";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import {
   Client,
   GatewayIntentBits,
@@ -12,6 +15,7 @@ import {
   Routes,
   SlashCommandBuilder,
   MessageFlags,
+  MessageReferenceType,
   type Message,
   type ButtonInteraction,
   type ChatInputCommandInteraction,
@@ -29,7 +33,7 @@ import type {
 } from "../types.js";
 import type { MessageStore } from "../../sessions/message-store.js";
 import { downloadPath } from "../../util/file-name.js";
-import { retryNetwork } from "../../util/net-error.js";
+import { markPartlySent, retryNetwork } from "../../util/net-error.js";
 import { prepareDiscordText } from "./formatter.js";
 
 // A suggested answer that looks like a bot menu's "model:opus" is marked as text
@@ -179,6 +183,27 @@ export function extractSnapshotDetails(snapshots?: any): { text: string; attachm
 /** How long a message is tried again while the network is down. */
 type Retry = "never" | "short" | "long";
 
+const errorText = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+
+// Where Discord keeps uploaded files; nothing else is fetched, whatever address a caller hands in
+const ATTACHMENT_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
+const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+const DOWNLOAD_TIMEOUT_MS = 5 * 60_000;
+const megabytes = (bytes: number): string => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+
+/** Close codes after which discord.js stops reconnecting, and what to do about each. */
+function closeReason(code: number): string {
+  if (code === 4004) {
+    return "Discord rejected the bot token (close code 4004): it was reset or is wrong. " +
+      "Put the current token into the bot's config and restart the bot.";
+  }
+  if (code === 4014) {
+    return "Discord closed the connection because an intent the bot uses is switched off (close code 4014). " +
+      "Enable MESSAGE CONTENT INTENT in the Discord Developer Portal -> Bot -> Privileged Gateway Intents, then restart the bot.";
+  }
+  return `Discord closed the connection for good (close code ${code}). Restart the bot.`;
+}
+
 export class DiscordAdapter implements ChannelAdapter {
   readonly type = "discord";
   private token: string;
@@ -186,6 +211,8 @@ export class DiscordAdapter implements ChannelAdapter {
   private client?: Client;
   // Reaction this bot last put on a message, so the next one can replace it
   private ownReactions = new Map<string, string>();
+  // The change being made to each message's reaction; the next one waits for it
+  private reactionQueue = new Map<string, Promise<void>>();
   private messageHandler?: MessageHandler;
   private commandHandlers = new Map<string, CommandHandler>();
   private callbackHandlers = new Map<string, (ctx: any) => Promise<void>>();
@@ -194,6 +221,12 @@ export class DiscordAdapter implements ChannelAdapter {
   // A button click arrives with the interaction's id, which is not a message; replies to it go to the message that
   // carried the buttons instead, or Discord shows them as replying to a message that cannot be loaded
   private buttonMessageIds = new Map<string, string>();
+  // Messages whose suggested answer was already picked: two clicks at once must not start two turns
+  private answeredButtonMessages = new Set<string>();
+  private buttonGuard?: (msg: InboundMessage) => boolean | Promise<boolean>;
+  private downloadLimit = MAX_DOWNLOAD_BYTES;
+  /** Called when Discord closed the connection and it will not come back by itself (token reset, intent switched off). */
+  onFatal?: (reason: string) => void;
   private stopped = false;
   private botName = "PocketAgent";
   private outboundCallback?: (chatId: string, text: string, messageId: string) => void;
@@ -217,6 +250,14 @@ export class DiscordAdapter implements ChannelAdapter {
 
   setForwarderBotIds(ids: string[] | Set<string>): void {
     this.forwarderBotIds = new Set(ids);
+  }
+
+  /**
+   * Asked before a click on a suggested answer changes anything. On false the clicker is told so and the message
+   * keeps its buttons; without a guard every click counts, and whoever handles the message decides.
+   */
+  setButtonGuard(guard: (msg: InboundMessage) => boolean | Promise<boolean>): void {
+    this.buttonGuard = guard;
   }
 
   setMessageStore(_store: MessageStore, botName?: string): void {
@@ -351,12 +392,14 @@ export class DiscordAdapter implements ChannelAdapter {
     ];
 
     const createClient = (intents: GatewayIntentBits[]) => {
-      return new Client({
+      const created = new Client({
         intents,
         partials: [Partials.Channel, Partials.Message],
-        // An agent quoting "@everyone" must not ping the whole server
-        allowedMentions: { parse: ["users", "roles"], repliedUser: true },
+        // An agent quoting "@everyone" or a role must not ping the whole server
+        allowedMentions: { parse: ["users"], repliedUser: true },
       });
+      this.watchConnection(created);
+      return created;
     };
 
     let client = createClient(fullIntents);
@@ -393,12 +436,19 @@ export class DiscordAdapter implements ChannelAdapter {
       if (message.system) return;
 
       let text = message.content.trim();
+      // Of the roles the bot holds, only the one Discord made for it stands for the bot: pinging @Members is not
+      // talking to it
+      const ownRoleId = message.guild?.members.me?.roles.botRole?.id;
+      const ownRoleMentioned = Boolean(ownRoleId && message.mentions.roles?.has(ownRoleId));
       const isMentioned = client.user && (
-        message.mentions.has(client.user, { ignoreRepliedUser: true, ignoreEveryone: true }) ||
+        message.mentions.has(client.user, { ignoreRepliedUser: true, ignoreEveryone: true, ignoreRoles: true }) ||
+        ownRoleMentioned ||
         text.includes(client.user.id)
       );
       if (client.user && isMentioned) {
-        text = text.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "").trim();
+        text = text.replace(new RegExp(`<@!?${client.user.id}>`, "g"), "");
+        if (ownRoleMentioned) text = text.replaceAll(`<@&${ownRoleId}>`, "");
+        text = text.trim();
       }
 
       const inboundAttachments: Attachment[] = extractDiscordAttachments(message.attachments);
@@ -420,13 +470,17 @@ export class DiscordAdapter implements ChannelAdapter {
       let isReplyToWebhook = false;
       const replyAttachments: Attachment[] = [];
 
-      if (message.reference?.messageId) {
+      // A forward points at a message of another channel, and its text is already in the snapshot: it is not a reply
+      const repliedToId = message.reference?.type === MessageReferenceType.Forward ? undefined : message.reference?.messageId;
+      if (repliedToId) {
         try {
-          const refMsg = await message.channel.messages.fetch(message.reference.messageId).catch(() => null);
+          const refMsg = await message.channel.messages.fetch(repliedToId).catch(() => null);
           if (refMsg) {
             isReplyToBot = client.user ? refMsg.author?.id === client.user.id : false;
-            // Webhook messages have refMsg.webhookId, or designated forwarder bot IDs
-            isReplyToWebhook = Boolean(refMsg.webhookId || (refMsg.author?.id && this.forwarderBotIds.has(refMsg.author.id)));
+            // A webhook's message, or one of a designated forwarder bot. The answer of any bot to a slash command
+            // carries a webhook id too, that of its application, and replying to one is not talking to this bot.
+            const isWebhook = Boolean(refMsg.webhookId) && refMsg.webhookId !== refMsg.applicationId;
+            isReplyToWebhook = isWebhook || Boolean(refMsg.author?.id && this.forwarderBotIds.has(refMsg.author.id));
             replySenderName = refMsg.author?.displayName || refMsg.author?.username || undefined;
             replyText = refMsg.content || undefined;
 
@@ -471,7 +525,7 @@ export class DiscordAdapter implements ChannelAdapter {
         }
 
         // Fall back to the messages seen lately if Discord would not return the one replied to
-        const cached = replyText ? undefined : this.recentMessagesCache.get(message.reference.messageId);
+        const cached = replyText ? undefined : this.recentMessagesCache.get(repliedToId);
         if (cached) {
           replyText = cached.text || undefined;
           if (!replySenderName) replySenderName = cached.sender;
@@ -524,7 +578,7 @@ export class DiscordAdapter implements ChannelAdapter {
         text,
         isGroup: message.guildId !== null,
         timestamp: Math.floor(message.createdTimestamp / 1000),
-        replyToMessageId: message.reference?.messageId,
+        replyToMessageId: repliedToId,
         replyText,
         replySenderName,
         replyAttachments: replyAttachments.length > 0 ? replyAttachments : undefined,
@@ -642,19 +696,7 @@ export class DiscordAdapter implements ChannelAdapter {
       } else {
         // If no callback handler matched, it's an interactive user button (e.g. from an AI prompt)
         const label = customId.startsWith(SAY_PREFIX) ? customId.slice(SAY_PREFIX.length) : customId;
-        const prevContent = btnInteraction.message?.content || "";
-        await btnInteraction.update({
-          content: prevContent ? `${prevContent}\n\n→ **${label}**` : `→ **${label}**`,
-          components: [],
-        }).catch(async () => {
-          await btnInteraction.deferUpdate().catch(() => {});
-        });
-        if (btnInteraction.message?.id) {
-          this.buttonMessageIds.set(btnInteraction.id, btnInteraction.message.id);
-          if (this.buttonMessageIds.size > 500) {
-            this.buttonMessageIds.delete(this.buttonMessageIds.keys().next().value!);
-          }
-        }
+        const buttonMessageId = btnInteraction.message?.id;
         const inbound: InboundMessage = {
           channelType: "discord",
           chatId: btnInteraction.channelId,
@@ -664,9 +706,46 @@ export class DiscordAdapter implements ChannelAdapter {
           text: label,
           isGroup: btnInteraction.guildId !== null,
           timestamp: Math.floor(btnInteraction.createdTimestamp / 1000),
-          replyToMessageId: btnInteraction.message?.id,
+          replyToMessageId: buttonMessageId,
           raw: btnInteraction,
         };
+        // Before the message is touched: someone the bot does not answer must not be able to take its buttons away
+        if (this.buttonGuard) {
+          const allowed = await Promise.resolve(this.buttonGuard(inbound)).catch((err) => {
+            this.log.error({ error: errorText(err), customId }, "Discord button guard failed");
+            return false;
+          });
+          if (!allowed) {
+            await btnInteraction.reply({ content: "You are not allowed to use this bot here.", flags: MessageFlags.Ephemeral }).catch(() => {});
+            return;
+          }
+        }
+        if (buttonMessageId) {
+          if (this.answeredButtonMessages.has(buttonMessageId)) {
+            await btnInteraction.deferUpdate().catch(() => {});
+            return;
+          }
+          this.answeredButtonMessages.add(buttonMessageId);
+          if (this.answeredButtonMessages.size > 500) {
+            this.answeredButtonMessages.delete(this.answeredButtonMessages.values().next().value!);
+          }
+        }
+        const prevContent = btnInteraction.message?.content || "";
+        const picked = prevContent ? `${prevContent}\n\n→ **${label}**` : `→ **${label}**`;
+        // The buttons go even when the choice cannot be written under the text: left in place they stay clickable
+        const removeButtons = () => btnInteraction.update({ components: [] });
+        const updated = picked.length <= 2000
+          ? btnInteraction.update({ content: picked, components: [] }).catch(removeButtons)
+          : removeButtons();
+        await updated.catch(async () => {
+          await btnInteraction.deferUpdate().catch(() => {});
+        });
+        if (buttonMessageId) {
+          this.buttonMessageIds.set(btnInteraction.id, buttonMessageId);
+          if (this.buttonMessageIds.size > 500) {
+            this.buttonMessageIds.delete(this.buttonMessageIds.keys().next().value!);
+          }
+        }
         if (this.messageHandler) {
           try {
             await this.messageHandler(inbound);
@@ -676,6 +755,33 @@ export class DiscordAdapter implements ChannelAdapter {
         }
       }
     });
+  }
+
+  /**
+   * Logs what happens to the connection. The "error" listener is also what keeps the gateway alive: discord.js
+   * turns a rejection that escapes one of its listeners into an "error" event, and Node ends the process on one
+   * that nobody listens for.
+   */
+  private watchConnection(client: Client): void {
+    client.on("error", (err) => this.log.error({ error: err }, "Discord client error"));
+    client.on("warn", (message) => this.log.warn({ message }, "Discord client warning"));
+    client.on("shardError", (err, shardId) => this.log.warn({ error: err, shardId }, "Discord connection error"));
+    client.on("shardReconnecting", (shardId) => this.log.info({ shardId }, "Discord connection lost, reconnecting"));
+    client.on("shardResume", (shardId, replayed) => this.log.info({ shardId, replayed }, "Discord connection resumed"));
+    // Only sent for the close codes discord.js does not reconnect after
+    client.on("shardDisconnect", (event, shardId) => this.connectionLost(client, closeReason(event.code), { shardId, code: event.code }));
+    client.on("invalidated", () => this.connectionLost(client, "Discord invalidated the bot's session and will not reconnect it. Restart the bot."));
+  }
+
+  private connectionLost(client: Client, reason: string, details: object = {}): void {
+    // A client that could not log in has reported that by failing start(), and one being stopped is meant to go
+    if (this.client !== client || this.stopped) return;
+    this.log.error(details, reason);
+    try {
+      this.onFatal?.(reason);
+    } catch (err) {
+      this.log.error({ error: errorText(err) }, "Discord onFatal handler failed");
+    }
   }
 
   async stop(): Promise<void> {
@@ -698,22 +804,19 @@ export class DiscordAdapter implements ChannelAdapter {
 
   /** Sends a message; `primary` is the id send() has always returned, `ids` those of every message posted. */
   private async deliver(msg: OutboundMessage): Promise<{ primary: string; ids: string[] }> {
-    if (!this.client) return { primary: "", ids: [] };
+    if (!this.client) {
+      if (msg.transient) return { primary: "", ids: [] };
+      throw new Error("Discord is not connected");
+    }
     const ids: string[] = [];
 
     const chunks = msg.transient ? prepareDiscordText(msg.text).slice(-1) : prepareDiscordText(msg.text);
-    const files = msg.attachments?.map((a) => {
-      const fileName = a.caption && /\.[a-z0-9]+$/i.test(a.caption) ? a.caption : basename(a.path);
-      return {
-        attachment: a.path,
-        name: fileName,
-        description: a.caption,
-      };
-    }) ?? [];
+    // The caption is the message's text. As the file's name, one ending like "… v2.1" would replace the real extension.
+    const files = msg.attachments?.map((a) => ({ attachment: a.path, name: basename(a.path), description: a.caption })) ?? [];
 
     const components = msg.buttons?.length ? choiceRows(msg.buttons) : undefined;
     const retry = msg.transient ? "never" : msg.important ? "long" : "short";
-    const channel = await this.fetchChannel(msg.chatId, retry);
+    const { channel, reason: channelError, error: channelCause } = await this.fetchChannel(msg.chatId, retry);
 
     let lastMsg: Message | undefined;
     for (let i = 0; i < chunks.length; i++) {
@@ -731,22 +834,40 @@ export class DiscordAdapter implements ChannelAdapter {
       if (isLast && components) payload.components = components;
       // Status messages and all but the first part of a reply arrive without a sound
       if (msg.silent || msg.transient || !isFirst) payload.flags = MessageFlags.SuppressNotifications;
-      lastMsg = await this.post(channel, msg.chatId, payload, retry);
-      if (lastMsg) {
-        ids.push(lastMsg.id);
-        this.recordOutbound(msg.chatId, lastMsg.id, chunk);
-        this.outboundCallback?.(msg.chatId, chunk, lastMsg.id);
+      // and those that are not the answer leave no mention badge with the person replied to
+      if (msg.silent || msg.transient) payload.allowedMentions = { parse: ["users"], repliedUser: false };
+      try {
+        // discord.js itself tries an upload that stalls three times; ours on top would hold the caller for minutes
+        lastMsg = await this.post(channel, msg.chatId, payload, payload.files && retry === "short" ? "never" : retry);
+      } catch (err) {
+        // A status message may get lost. Anything else must not look sent when it was not: the agent would tell the
+        // user about a file or a message that never arrived. The parts after a lost one stay unsent, since without
+        // it they are not the answer.
+        if (msg.transient) return { primary: "", ids };
+        const what = chunks.length > 1 ? `part ${i + 1} of ${chunks.length}` : "the message";
+        const withFiles = payload.files ? ` with its ${files.length > 1 ? "files" : "file"}` : "";
+        const posted = ids.length > 0 ? ` (the ${ids.length === 1 ? "part" : `${ids.length} parts`} before it arrived)` : "";
+        // Why the channel could not be opened says whether it is worth trying again (the network), not the "no such
+        // channel" that follows from it
+        const failure = new Error(`Discord did not take ${what}${withFiles}: ${channelError ?? errorText(err)}${posted}`, { cause: channelCause ?? err });
+        throw markPartlySent(failure, ids, chunks.slice(i).join("\n"));
       }
+      ids.push(lastMsg.id);
+      this.recordOutbound(msg.chatId, lastMsg.id, chunk);
+      this.outboundCallback?.(msg.chatId, chunk, lastMsg.id);
     }
-    // A status message may get lost. Anything else must not look sent when it was not: the agent would tell the
-    // user about a file or a message that never arrived.
-    if (!msg.transient && chunks.length > 0 && ids.length === 0) throw new Error("Discord did not take the message");
     return { primary: lastMsg?.id ?? "", ids };
   }
 
-  private async fetchChannel(chatId: string, retry: Retry) {
+  /** The channel to post in, or null and why Discord would not give it. */
+  private async fetchChannel(chatId: string, retry: Retry): Promise<{ channel: unknown; reason?: string; error?: unknown }> {
     const fetch = () => this.client!.channels.fetch(chatId);
-    return (retry === "never" ? fetch() : this.retry(chatId, fetch, retry)).catch(() => null);
+    try {
+      return { channel: await (retry === "never" ? fetch() : this.retry(chatId, fetch, retry)) };
+    } catch (err) {
+      this.log.warn({ error: errorText(err), chatId }, "Could not open the Discord channel");
+      return { channel: null, reason: errorText(err), error: err };
+    }
   }
 
   private retry<T>(chatId: string, run: () => Promise<T>, retry: Retry): Promise<T> {
@@ -760,10 +881,15 @@ export class DiscordAdapter implements ChannelAdapter {
   async sendWithButtons(chatId: string, text: string, buttons: InlineButton[][]): Promise<string> {
     if (!this.client) return "";
 
+    // Discord takes five rows of five. A menu laid out otherwise (one button per row, more than five rows) is packed
+    // anew, or the buttons past that would be dropped without a word.
+    const fits = buttons.length <= 5 && buttons.every((row) => row.length <= 5);
+    const flat = buttons.flat().slice(0, 25);
+    const layout = fits ? buttons : Array.from({ length: Math.ceil(flat.length / 5) }, (_, i) => flat.slice(i * 5, i * 5 + 5));
     const rows: ActionRowBuilder<ButtonBuilder>[] = [];
-    for (const buttonRow of buttons.slice(0, 5)) {
+    for (const buttonRow of layout) {
       const row = new ActionRowBuilder<ButtonBuilder>();
-      for (const btn of buttonRow.slice(0, 5)) {
+      for (const btn of buttonRow) {
         row.addComponents(
           new ButtonBuilder()
             .setCustomId(btn.data)
@@ -776,12 +902,13 @@ export class DiscordAdapter implements ChannelAdapter {
       }
     }
 
-    const channel = await this.fetchChannel(chatId, "short");
+    const { channel } = await this.fetchChannel(chatId, "short");
     const chunks = prepareDiscordText(text);
     let id = "";
     for (let i = 0; i < chunks.length; i++) {
       // The buttons go below the end of a long text
-      const sent = await this.post(channel, chatId, { content: chunks[i], ...(i === chunks.length - 1 ? { components: rows } : {}) });
+      const sent = await this.post(channel, chatId, { content: chunks[i], ...(i === chunks.length - 1 ? { components: rows } : {}) })
+        .catch(() => undefined);
       if (!sent?.id) continue;
       id = sent.id;
       this.recordOutbound(chatId, id, chunks[i]);
@@ -790,13 +917,16 @@ export class DiscordAdapter implements ChannelAdapter {
     return id;
   }
 
-  /** Posts one message: as the answer to the slash command being handled if it has none yet, otherwise in the channel. */
+  /**
+   * Posts one message: as the answer to the slash command being handled if it has none yet, otherwise in the channel.
+   * Rejects, with the failure logged, if Discord did not take it.
+   */
   private async post(
     channel: unknown,
     chatId: string,
     payload: any,
     retry: Retry = "short",
-  ): Promise<Message | undefined> {
+  ): Promise<Message> {
     const slash = this.slash.getStore();
     if (slash && !slash.answered && slash.chatId === chatId) {
       slash.answered = true;
@@ -807,12 +937,17 @@ export class DiscordAdapter implements ChannelAdapter {
         this.log.warn({ error: err instanceof Error ? err.message : String(err), chatId }, "Could not answer the slash command, posting in the channel");
       }
     }
-    if (!(channel as any)?.isTextBased?.()) return undefined;
-    const send = (): Promise<Message> => (channel as any).send(payload);
-    return (retry === "never" ? send() : this.retry(chatId, send, retry)).catch((err: any) => {
-      this.log.error({ error: err?.message, chatId }, "Failed to send message to Discord channel");
-      return undefined;
-    });
+    try {
+      if (!(channel as any)?.isTextBased?.()) throw new Error("Channel not found or not text-based");
+      // One nonce for every attempt: when only the answer to a request got lost, Discord returns the message it
+      // already has instead of posting it again
+      const once = { ...payload, nonce: randomBytes(12).toString("hex"), enforceNonce: true };
+      const send = (): Promise<Message> => (channel as any).send(once);
+      return await (retry === "never" ? send() : this.retry(chatId, send, retry));
+    } catch (err) {
+      this.log.error({ error: errorText(err), chatId }, "Failed to send message to Discord channel");
+      throw err;
+    }
   }
 
   /** Rejects if the message could not be edited, so that the caller can send the text as a new one. */
@@ -835,7 +970,7 @@ export class DiscordAdapter implements ChannelAdapter {
     for (let i = 0; i < chunks.length; i++) {
       const payload: any = { content: chunks[i] };
       if (components && i === chunks.length - 1) payload.components = components;
-      const sent = i === 0 ? await msg.edit(payload) : await this.post(channel, chatId, payload);
+      const sent = i === 0 ? await msg.edit(payload) : await this.post(channel, chatId, payload).catch(() => undefined);
       const id = i === 0 ? messageId : sent?.id;
       if (!id) continue;
       this.recordOutbound(chatId, id, chunks[i]);
@@ -843,7 +978,16 @@ export class DiscordAdapter implements ChannelAdapter {
     }
   }
 
+  /** One change at a time per message: two at once would both find no reaction to replace, and both would stay. */
   async setReaction(chatId: string, messageId: string, emoji: string | null): Promise<void> {
+    const earlier = this.reactionQueue.get(messageId) ?? Promise.resolve();
+    const change = earlier.then(() => this.applyReaction(chatId, messageId, emoji));
+    this.reactionQueue.set(messageId, change);
+    await change;
+    if (this.reactionQueue.get(messageId) === change) this.reactionQueue.delete(messageId);
+  }
+
+  private async applyReaction(chatId: string, messageId: string, emoji: string | null): Promise<void> {
     if (!this.client?.user) return;
     try {
       const channel = await this.client.channels.fetch(chatId).catch(() => null);
@@ -908,13 +1052,41 @@ export class DiscordAdapter implements ChannelAdapter {
     await this.sendDocument(chatId, filePath, caption);
   }
 
+  /** Saves an attachment. `fileId` is its address on Discord's file servers; it is written straight to disk, up to a limit. */
   async downloadFile(fileId: string, destDir: string, fileName?: string): Promise<string> {
-    const resp = await fetch(fileId);
-    if (!resp.ok) throw new Error(`Failed to download Discord file: ${resp.status}`);
-    const buffer = Buffer.from(await resp.arrayBuffer());
-    const localPath = downloadPath(destDir, fileName ?? new URL(fileId).pathname);
+    const url = URL.canParse(fileId) ? new URL(fileId) : undefined;
+    if (!url || !/^https?:$/.test(url.protocol) || !ATTACHMENT_HOSTS.has(url.hostname)) {
+      throw new Error("Not a Discord attachment address");
+    }
+    const limit = megabytes(this.downloadLimit);
+    const resp = await fetch(url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+    if (!resp.ok || !resp.body) throw new Error(`Failed to download Discord file: ${resp.status}`);
+    const declared = Number(resp.headers.get("content-length"));
+    if (declared > this.downloadLimit) {
+      await resp.body.cancel().catch(() => {});
+      throw new Error(`Discord file is ${megabytes(declared)}, over the ${limit} limit for downloads`);
+    }
+    const localPath = downloadPath(destDir, fileName ?? url.pathname);
     mkdirSync(destDir, { recursive: true });
-    writeFileSync(localPath, buffer);
+    let received = 0;
+    const max = this.downloadLimit;
+    try {
+      await pipeline(
+        Readable.fromWeb(resp.body as any),
+        // The length a server states is not checked against what it sends
+        async function* (source: AsyncIterable<Buffer>) {
+          for await (const piece of source) {
+            received += piece.length;
+            if (received > max) throw new Error(`Discord file is over the ${limit} limit for downloads`);
+            yield piece;
+          }
+        },
+        createWriteStream(localPath),
+      );
+    } catch (err) {
+      rmSync(localPath, { force: true });
+      throw err;
+    }
     return localPath;
   }
 

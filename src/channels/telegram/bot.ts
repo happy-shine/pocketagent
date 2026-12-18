@@ -1,4 +1,4 @@
-import { Bot } from "grammy";
+import { Bot, InputFile } from "grammy";
 import { apiThrottler } from "@grammyjs/transformer-throttler";
 import https from "node:https";
 import type { Logger } from "pino";
@@ -19,11 +19,30 @@ const UNTHROTTLED = new Set(["sendMessageDraft", "sendRichMessageDraft", "sendCh
 // Out of date by the time the limit is over
 const NOT_REPEATED = new Set(["sendMessageDraft", "sendRichMessageDraft", "sendChatAction"]);
 
+// grammY waits 500 s for an answer, and on a dead connection that is how long it takes until a message is sent again.
+// Telegram answers at once, and the request that waits for updates within 30 s.
+const CALL_TIMEOUT_MS = 60_000;
+
 export function createBot(token: string, log: Logger): Bot {
   const bot = new Bot(token, {
     client: {
       baseFetchConfig: { agent: ipv4Agent },
     },
+  });
+  // The innermost step, so that the time a request waits for its turn does not count. A large file may take longer.
+  bot.api.config.use(async (prev, method, payload, signal) => {
+    if (Object.values(payload).some((value) => value instanceof InputFile)) return prev(method, payload, signal);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    const timer = setTimeout(abort, CALL_TIMEOUT_MS);
+    if (signal?.aborted) abort();
+    signal?.addEventListener("abort", abort);
+    try {
+      return await prev(method, payload, controller.signal as unknown as typeof signal);
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+    }
   });
   // The throttler only avoids limits. When Telegram reports one it says how long to wait, and the message would be lost
   // otherwise.

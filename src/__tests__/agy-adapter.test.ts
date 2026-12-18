@@ -214,6 +214,8 @@ describe("Antigravity adapter", () => {
       try {
         const adapter = makeAdapter();
         const session = makeSession();
+        // A conversation is never replaced after its first turn
+        await collect(adapter.sendMessage(session, "small", "bot-1"));
         setContext(AGY_ROTATE_CONTEXT_TOKENS + 1);
         await collect(adapter.sendMessage(session, "big task", "bot-1"));
         session.turns.push({ id: "t2", ts: Date.now(), role: "assistant", engine: "agy", text: "did the big task" });
@@ -235,6 +237,7 @@ describe("Antigravity adapter", () => {
     try {
       const adapter = makeAdapter();
       const session = makeSession();
+      await collect(adapter.sendMessage(session, "small", "bot-1"));
       setContext(AGY_ROTATE_CONTEXT_TOKENS + 1);
       await collect(adapter.sendMessage(session, "big task", "bot-1"));
       const before = calls().length;
@@ -253,6 +256,7 @@ describe("Antigravity adapter", () => {
     const adapter = makeAdapter();
     const session = makeSession();
     adapter.updateConfig({ contextLimitTokens: 50_000 });
+    await collect(adapter.sendMessage(session, "small", "bot-1"));
     setContext(50_001);
     await collect(adapter.sendMessage(session, "one", "bot-1"));
     expect(session.agySessionId).toBeUndefined();

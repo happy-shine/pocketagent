@@ -7,16 +7,18 @@ const execFileAsync = promisify(execFile);
 let cachedCapabilities: EngineCapabilities | null = null;
 let lastFetchedAt = 0;
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
-
-const DEFAULT_AGY_EFFORTS: EffortInfo[] = [
-  { id: "low", label: "Low" },
-  { id: "medium", label: "Medium" },
-  { id: "high", label: "High" },
-];
+// A list that could not be fetched is asked for again soon: the CLI may only have been busy, or not logged in yet
+const FAILED_CACHE_TTL_MS = 30 * 1000;
+let cacheTtlMs = CACHE_TTL_MS;
 
 const TIER_LABELS: Record<string, string> = {
   none: "None", minimal: "Minimal", low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max",
 };
+
+/** What `agy --help` lists for --effort. */
+export const AGY_EFFORTS = ["none", "low", "medium", "high", "xhigh", "max"];
+
+const DEFAULT_AGY_EFFORTS: EffortInfo[] = AGY_EFFORTS.map((id) => ({ id, label: TIER_LABELS[id] }));
 
 /**
  * The reasoning tier a model id carries, as in gemini-4-argon-medium or gemini-4-hydrogen-xhigh. Such a model
@@ -41,7 +43,7 @@ export async function discoverAgyCapabilities(
   forceRefresh: boolean = false,
 ): Promise<EngineCapabilities> {
   const now = Date.now();
-  if (!forceRefresh && cachedCapabilities && now - lastFetchedAt < CACHE_TTL_MS) {
+  if (!forceRefresh && cachedCapabilities && now - lastFetchedAt < cacheTtlMs) {
     return cachedCapabilities;
   }
 
@@ -69,19 +71,22 @@ export async function discoverAgyCapabilities(
         }
       }
     }
-  } catch (err) {
-    // If CLI models command fails, fall back to known models
-    if (models.length === 0) {
-      models.push(
-        agyModel("gemini-4-argon-high", "Gemini 4 Argon (High)"),
-        agyModel("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
-        agyModel("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
-        agyModel("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
-        agyModel("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
-        { ...agyModel("claude-sonnet-4-6", "Claude Sonnet 4.6"), defaultEffort: "high" },
-        { ...agyModel("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"), defaultEffort: "high" },
-      );
-    }
+  } catch {
+    // Falls back to the known models below
+  }
+
+  // The command failed, or ran and listed nothing that reads as a model (a login notice, a changed format)
+  const listed = models.length > 0;
+  if (!listed) {
+    models.push(
+      agyModel("gemini-4-argon-high", "Gemini 4 Argon (High)"),
+      agyModel("gemini-4-argon-medium", "Gemini 4 Argon (Medium)"),
+      agyModel("gemini-4-argon-low", "Gemini 4 Argon (Low)"),
+      agyModel("gemini-3.8-flash-high", "Gemini 3.8 Flash (High)"),
+      agyModel("gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)"),
+      { ...agyModel("claude-sonnet-4-6", "Claude Sonnet 4.6"), defaultEffort: "high" },
+      { ...agyModel("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"), defaultEffort: "high" },
+    );
   }
 
   // Merge customModels from config (giving priority or deduplicating)
@@ -98,5 +103,6 @@ export async function discoverAgyCapabilities(
     supportsCustomModel: true,
   };
   lastFetchedAt = now;
+  cacheTtlMs = listed ? CACHE_TTL_MS : FAILED_CACHE_TTL_MS;
   return cachedCapabilities;
 }

@@ -9,7 +9,14 @@ const execFileAsync = promisify(execFile);
 let cachedCapabilities: EngineCapabilities | null = null;
 let lastFetchedAt = 0;
 let cachedStamp = "";
+let cacheTtlMs = 0;
+// The lookup under way, shared by everyone who asks meanwhile
+let pending: Promise<EngineCapabilities> | null = null;
 const CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+// The built-in list stands in after a failed lookup, which is tried again soon
+const FAILURE_TTL_MS = 30 * 1000;
+// The catalog Codex ships with is about 1 MB already, the default limit of execFile
+const MODELS_MAX_BUFFER = 8 * 1024 * 1024;
 
 function modelsCachePath(): string {
   const codexHome = process.env.CODEX_HOME || join(process.env.HOME || "", ".codex");
@@ -53,13 +60,16 @@ export function listedCodexModels(raw: RawCodexModel[]): RawCodexModel[] {
     .map(({ m }) => m);
 }
 
-const FALLBACK_CODEX_MODELS: ModelInfo[] = [
-  { id: "gpt-6-astra", label: "GPT-6-Astra", isDefault: true },
-  { id: "gpt-5.6-sol", label: "GPT-5.6-Sol" },
-  { id: "gpt-5.6-terra", label: "GPT-5.6-Terra" },
-  { id: "gpt-5.6-luna", label: "GPT-5.6-Luna" },
-  { id: "gpt-5.5", label: "GPT-5.5" },
-  { id: "gpt-5.3-codex-spark", label: "GPT-5.3-Codex-Spark" },
+const FALLBACK_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+/** Offered when the CLI's own list cannot be read; the first is the default model. */
+const FALLBACK_CODEX_MODELS: Array<{ id: string; label: string; defaultEffort: string; efforts: string[] }> = [
+  { id: "gpt-6-astra", label: "GPT-6-Astra", defaultEffort: "medium", efforts: FALLBACK_EFFORTS },
+  { id: "gpt-5.6-sol", label: "GPT-5.6-Sol", defaultEffort: "low", efforts: FALLBACK_EFFORTS },
+  { id: "gpt-5.6-terra", label: "GPT-5.6-Terra", defaultEffort: "medium", efforts: FALLBACK_EFFORTS },
+  { id: "gpt-5.6-luna", label: "GPT-5.6-Luna", defaultEffort: "medium", efforts: FALLBACK_EFFORTS.slice(0, 5) },
+  { id: "gpt-5.5", label: "GPT-5.5", defaultEffort: "medium", efforts: FALLBACK_EFFORTS.slice(0, 4) },
+  { id: "gpt-5.3-codex-spark", label: "GPT-5.3-Codex-Spark", defaultEffort: "high", efforts: FALLBACK_EFFORTS.slice(0, 4) },
 ];
 
 const EFFORT_LABEL_MAP: Record<string, string> = {
@@ -76,17 +86,23 @@ export async function discoverCodexCapabilities(
   customModels: ModelInfo[] = [],
   forceRefresh: boolean = false,
 ): Promise<EngineCapabilities> {
-  const now = Date.now();
-  const stamp = modelsCacheStamp();
-  if (!forceRefresh && cachedCapabilities && now - lastFetchedAt < CACHE_TTL_MS && stamp === cachedStamp) {
+  if (!forceRefresh && cachedCapabilities && Date.now() - lastFetchedAt < cacheTtlMs && modelsCacheStamp() === cachedStamp) {
     return cachedCapabilities;
   }
+  pending ??= readCodexCapabilities(binary, customModels).finally(() => {
+    pending = null;
+  });
+  return pending;
+}
 
+async function readCodexCapabilities(binary: string, customModels: ModelInfo[]): Promise<EngineCapabilities> {
+  const now = Date.now();
+  const stamp = modelsCacheStamp();
   let rawModels: RawCodexModel[] = [];
 
   // 1. Try running `codex debug models`
   try {
-    const { stdout } = await execFileAsync(binary, ["debug", "models"], { timeout: 6000 });
+    const { stdout } = await execFileAsync(binary, ["debug", "models"], { timeout: 6000, maxBuffer: MODELS_MAX_BUFFER });
     const data = JSON.parse(stdout);
     if (Array.isArray(data.models)) {
       rawModels = data.models;
@@ -134,70 +150,16 @@ export async function discoverCodexCapabilities(
       }
     }
   } else {
-    models.push(
-      {
-        id: "gpt-6-astra",
-        label: "GPT-6-Astra",
-        isDefault: true,
-        defaultEffort: "medium",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "medium",
-        })),
-      },
-      {
-        id: "gpt-5.6-sol",
-        label: "GPT-5.6-Sol",
-        defaultEffort: "low",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "low",
-        })),
-      },
-      {
-        id: "gpt-5.6-terra",
-        label: "GPT-5.6-Terra",
-        defaultEffort: "medium",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "medium",
-        })),
-      },
-      {
-        id: "gpt-5.6-luna",
-        label: "GPT-5.6-Luna",
-        defaultEffort: "medium",
-        supportedEfforts: ["low", "medium", "high", "xhigh", "max"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "medium",
-        })),
-      },
-      {
-        id: "gpt-5.5",
-        label: "GPT-5.5",
-        defaultEffort: "medium",
-        supportedEfforts: ["low", "medium", "high", "xhigh"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "medium",
-        })),
-      },
-      {
-        id: "gpt-5.3-codex-spark",
-        label: "GPT-5.3-Codex-Spark",
-        defaultEffort: "high",
-        supportedEfforts: ["low", "medium", "high", "xhigh"].map((e) => ({
-          id: e,
-          label: EFFORT_LABEL_MAP[e] ?? e,
-          isDefault: e === "high",
-        })),
-      },
-    );
-    ["low", "medium", "high", "xhigh", "max", "ultra"].forEach((e) => effortSet.add(e));
+    FALLBACK_CODEX_MODELS.forEach((m, i) => {
+      models.push({
+        id: m.id,
+        label: m.label,
+        isDefault: i === 0,
+        defaultEffort: m.defaultEffort,
+        supportedEfforts: m.efforts.map((e) => ({ id: e, label: EFFORT_LABEL_MAP[e] ?? e, isDefault: e === m.defaultEffort })),
+      });
+    });
+    FALLBACK_EFFORTS.forEach((e) => effortSet.add(e));
   }
 
   // Include custom models configured in config.yaml
@@ -224,6 +186,7 @@ export async function discoverCodexCapabilities(
   };
   lastFetchedAt = now;
   cachedStamp = stamp;
+  cacheTtlMs = rawModels.length > 0 ? CACHE_TTL_MS : FAILURE_TTL_MS;
 
   return cachedCapabilities;
 }

@@ -25,6 +25,11 @@ export interface CodexNotification {
 const STARTUP_TIMEOUT_MS = 60_000;
 const STEER_TIMEOUT_MS = 10_000;
 
+interface WaitingSteer {
+  send: () => void;
+  refuse: (reason: string) => void;
+}
+
 export class CodexAppServer {
   /** The thread this process has loaded */
   threadId?: string;
@@ -39,6 +44,10 @@ export class CodexAppServer {
   private queue: CodexNotification[] = [];
   private inTurn = false;
   private wake?: () => void;
+  // A turn is starting or running. True from the start, since the process is started for a turn
+  private turnDue = true;
+  // Messages for a turn that is still starting, oldest first
+  private waitingSteers: WaitingSteer[] = [];
 
   constructor(readonly proc: ChildProcess, readonly settings: string) {
     const output = new LineReader(proc.stdout!);
@@ -80,6 +89,7 @@ export class CodexAppServer {
   async *turn(prompt: string, model?: string, effort?: string): AsyncGenerator<CodexNotification> {
     this.queue = [];
     this.inTurn = true;
+    this.turnDue = true;
     try {
       const started = await this.request("turn/start", {
         threadId: this.threadId,
@@ -88,6 +98,7 @@ export class CodexAppServer {
         effort: effort ?? this.defaults.effort,
       });
       this.turnId = (started.turn as Json | undefined)?.id as string | undefined;
+      if (this.turnId) for (const waiting of this.waitingSteers.splice(0)) waiting.send();
       while (true) {
         const next = this.queue.shift();
         if (next) {
@@ -101,21 +112,49 @@ export class CodexAppServer {
       }
     } finally {
       this.inTurn = false;
+      this.turnDue = false;
       this.turnId = undefined;
       this.queue = [];
+      this.refuseSteers("The turn is over");
     }
   }
 
   /** Asks Codex to end the running turn; false when it has not started yet. */
   interrupt(): boolean {
+    this.refuseSteers("The turn was stopped");
     if (!this.turnId) return false;
     this.request("turn/interrupt", { threadId: this.threadId, turnId: this.turnId }).catch(() => {});
     return true;
   }
 
-  /** Adds a message to the running turn. Rejects when that turn is over. */
-  async steer(text: string): Promise<void> {
-    if (!this.turnId) throw new Error("No turn is running");
+  /**
+   * Adds a message to the running turn. One that comes while the turn is still starting waits up to `waitMs` for
+   * it, and such messages reach Codex in the order they came. Rejects when no turn takes it.
+   */
+  steer(text: string, waitMs = 0): Promise<void> {
+    if (this.turnId) return this.sendSteer(text);
+    if (this.closed || !this.turnDue || waitMs <= 0) return Promise.reject(new Error("No turn is running"));
+    return new Promise<void>((resolve, reject) => {
+      const waiting: WaitingSteer = {
+        send: () => {
+          clearTimeout(timer);
+          this.sendSteer(text).then(resolve, reject);
+        },
+        refuse: (reason) => {
+          clearTimeout(timer);
+          reject(new Error(reason));
+        },
+      };
+      // A message that gave up must not reach a turn later: by then it has a turn of its own
+      const timer = setTimeout(() => {
+        this.waitingSteers = this.waitingSteers.filter((w) => w !== waiting);
+        reject(new Error("The turn did not start in time"));
+      }, waitMs);
+      this.waitingSteers.push(waiting);
+    });
+  }
+
+  private async sendSteer(text: string): Promise<void> {
     await this.request(
       "turn/steer",
       { threadId: this.threadId, expectedTurnId: this.turnId, input: [{ type: "text", text, text_elements: [] }] },
@@ -123,7 +162,12 @@ export class CodexAppServer {
     );
   }
 
+  private refuseSteers(reason: string): void {
+    for (const waiting of this.waitingSteers.splice(0)) waiting.refuse(reason);
+  }
+
   stop(): void {
+    this.refuseSteers("Codex was stopped");
     this.proc.stdin?.end();
     terminate(this.proc);
   }
@@ -179,6 +223,7 @@ export class CodexAppServer {
     this.closed = true;
     for (const { reject } of this.pending.values()) reject(new Error("Codex stopped"));
     this.pending.clear();
+    this.refuseSteers("Codex stopped");
     this.wake?.();
   }
 }

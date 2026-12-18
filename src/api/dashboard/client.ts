@@ -1,7 +1,8 @@
 // @ts-nocheck
 // Browser-side dashboard app. getDashboardHtml() embeds this function's source with toString(), so it runs in the
 // page, not in Node: everything it needs must live inside it, apart from the helpers in ./lib.ts, which are embedded
-// alongside it (escapeHtml, mdInline, renderMarkdown, renderTgHtml, renderRich, splitReply, describeCron).
+// alongside it (escapeHtml, mdInline, renderMarkdown, renderTgHtml, renderRich, mergeList, rebaseConfig, splitReply,
+// describeCron).
 // Do not import anything here.
 
 export function dashboardClient() {
@@ -182,7 +183,9 @@ export function dashboardClient() {
   // ---------------------------------------------------------------- state
   const S = {
     status: null, statusAt: Date.now(), online: true,
-    config: null, yaml: "", configPath: "",
+    // cfgVersion names the config file the draft was started from; a save sends it back so the server can
+    // refuse to overwrite a file that changed since
+    config: null, yaml: "", configPath: "", cfgVersion: "",
     caps: {}, skills: [], hubDir: "", pairings: [],
     sessions: [], workspaces: [], cron: [], cronTz: "", jobs: [],
     loaded: {}, lastSync: 0,
@@ -191,7 +194,7 @@ export function dashboardClient() {
   const ui = {
     route: { page: "overview", args: [] },
     ses: { ch: "all", bot: "", q: "" },
-    sesSel: {},
+    sesSel: {}, sesAuto: null, cronAuto: null,
     cronF: { st: "all", bot: "", q: "" },
     jobsF: { st: "all", bot: "", q: "" },
     turns: {}, files: {}, runs: {}, soul: {}, skill: {}, logs: {},
@@ -199,7 +202,7 @@ export function dashboardClient() {
     jobOpen: null, follow: {},
     engOpen: null, reveal: {}, newBot: null,
     rail: false, diffOpen: false,
-    compose: {}, yamlText: null, skillText: {},
+    compose: {}, yamlText: null, yamlVer: "", skillText: {}, skillGen: 0,
     pal: null, fb: null,
   };
   let composing = false;
@@ -223,7 +226,13 @@ export function dashboardClient() {
     try {
       data = await res.json();
     } catch {}
-    if (!res.ok || data.ok === false) throw new Error(data.error || "HTTP " + res.status);
+    if (!res.ok || data.ok === false) {
+      // Some refusals say more than a message (a save conflict carries the current config), so keep the body
+      const err = new Error(data.error || "HTTP " + res.status);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
     return data;
   }
 
@@ -240,13 +249,10 @@ export function dashboardClient() {
       }
     },
     config: async () => {
+      const seq = cfgSeq;
       const d = await api("/api/config");
-      const next = d.config || {};
-      // Keep unsaved edits: replay them on top of the config the server now has
-      draft = draft && S.config && isDirty() ? rebase(S.config, next) : clone(next);
-      S.config = next;
-      S.yaml = d.yaml || "";
-      S.configPath = d.configPath || "";
+      // A save that finished while this was on its way has newer state than this answer
+      if (seq === cfgSeq) adoptConfig(d);
     },
     models: async (force) => {
       const d = await api("/api/models" + (force ? "?refresh=true" : ""));
@@ -276,32 +282,80 @@ export function dashboardClient() {
       S.jobs = d.jobs || [];
     },
   };
+  // Takes the config the server now has. Unsaved edits are kept: they are replayed on top of it.
+  let cfgSeq = 0;
+  function adoptConfig(d) {
+    cfgSeq++;
+    const next = d.config || {};
+    const yaml = d.yaml || "";
+    draft = draft && S.config && isDirty() ? rebase(S.config, next) : clone(next);
+    // YAML text that was never changed just follows the file; text that was changed stays, and the page says so
+    if (ui.yamlText !== null && ui.yamlText === S.yaml) ui.yamlText = null;
+    S.config = next;
+    S.yaml = yaml;
+    if (d.configPath) S.configPath = d.configPath;
+    S.cfgVersion = d.version || "";
+  }
+
   const inflight = {};
+  const queued = {};
+  function startLoad(k, force) {
+    const p = loaders[k](force)
+      .then(() => {
+        S.loaded[k] = true;
+      })
+      .finally(() => {
+        if (inflight[k] === p) delete inflight[k];
+      });
+    inflight[k] = p;
+    return p;
+  }
+  function loadKind(k, force) {
+    if (!inflight[k] && !queued[k]) return startLoad(k, force);
+    // The request that is out may have been answered before whatever the caller just changed (and without
+    // `force`), so one more runs after it; everyone who asks meanwhile shares that one
+    if (!queued[k]) {
+      const q = (queued[k] = { force: false });
+      q.promise = Promise.resolve(inflight[k])
+        .catch(() => {})
+        .then(() => {
+          delete queued[k];
+          return startLoad(k, q.force);
+        });
+    }
+    if (force) queued[k].force = true;
+    return queued[k].promise;
+  }
+  /** Resolves once every kind has been fetched after this call, with the first error if any failed. */
   async function load(kinds, force) {
-    const todo = kinds.filter((k) => !inflight[k]);
-    todo.forEach((k) => (inflight[k] = true));
-    const res = await Promise.allSettled(todo.map((k) => loaders[k](force)));
-    todo.forEach((k, i) => {
-      inflight[k] = false;
-      if (res[i].status === "fulfilled") S.loaded[k] = true;
-    });
+    const res = await Promise.allSettled(kinds.map((k) => loadKind(k, force)));
     S.lastSync = Date.now();
-    onData(todo);
+    onData(kinds);
+    const bad = res.find((r) => r.status === "rejected");
+    return bad ? bad.reason || new Error("Request failed") : null;
   }
   const POLLED = { status: 1, pairings: 1, jobs: 1, sessions: 1, cron: 1 };
+  let wasOnline = true;
   function onData(kinds) {
     renderSide();
     renderDirty();
     const p = PAGES[ui.route.page];
+    const back = S.online && !wasOnline;
+    const flipped = S.online !== wasOnline;
+    wasOnline = S.online;
+    // What failed while the gateway was away is asked for again now that it answers
+    if (back) retryFailed();
     // Config, models and skills feed every page; the polled kinds only matter to the pages that list them
-    if (kinds.some((k) => !POLLED[k] || p.deps.includes(k))) renderMain();
+    if (flipped || kinds.some((k) => !POLLED[k] || p.deps.includes(k))) renderMain();
     else updateLive();
   }
 
-  // Fetches a lazily loaded resource once per stamp, then re-renders.
+  // Fetches a lazily loaded resource once per stamp, then re-renders. A failure is not remembered under the
+  // stamp: the next render that still wants the resource asks again, though not more often than every few seconds.
+  const RETRY_MS = 5000;
   function ensure(cache, key, stamp, fetcher) {
     const c = cache[key];
-    if (c && (c.loading || c.stamp === stamp)) return c;
+    if (c && (c.loading || (c.stamp === stamp && (!c.err || Date.now() - c.failedAt < RETRY_MS)))) return c;
     const prev = c && c.data;
     cache[key] = { loading: true, stamp, data: prev, err: null };
     fetcher()
@@ -310,10 +364,15 @@ export function dashboardClient() {
         renderMain();
       })
       .catch((e) => {
-        cache[key] = { loading: false, stamp, data: prev, err: e.message };
+        cache[key] = { loading: false, stamp, data: prev, err: e.message, failedAt: Date.now() };
         renderMain();
       });
     return cache[key];
+  }
+  function retryFailed() {
+    for (const cache of [ui.turns, ui.files, ui.runs, ui.soul, ui.skill]) {
+      for (const k of Object.keys(cache)) if (cache[k].err) cache[k].failedAt = 0;
+    }
   }
 
   const POLLS = [
@@ -321,6 +380,8 @@ export function dashboardClient() {
     { kinds: ["jobs"], every: () => (S.jobs.some(jobActive) ? 3000 : 8000) },
     { kinds: ["sessions"], every: () => 15000 },
     { kinds: ["cron"], every: () => (S.cron.some((j) => j.running) ? 5000 : 15000) },
+    // The config changes behind this tab too: `pa pairing approve`, a hand edit, another tab
+    { kinds: ["config"], every: () => 30000 },
   ];
   const lastPoll = {};
   let lastLogPoll = 0;
@@ -330,7 +391,9 @@ export function dashboardClient() {
       POLLS.forEach((p, i) => {
         if (t - (lastPoll[i] || t) >= p.every()) {
           lastPoll[i] = t;
-          load(p.kinds);
+          // A poll has nothing to add to a request that is still out
+          const kinds = p.kinds.filter((k) => !inflight[k] && !queued[k]);
+          if (kinds.length) load(kinds);
         } else if (!lastPoll[i]) lastPoll[i] = t;
       });
       if (t - lastLogPoll >= 2000) {
@@ -499,27 +562,8 @@ export function dashboardClient() {
     // engines.default and the legacy top-level defaultEngine always move together; show them once
     return ch.some((c) => c.path.join(".") === "engines.default") ? ch.filter((c) => c.path.join(".") !== "defaultEngine") : ch;
   }
-  function rebase(old, next) {
-    const out = clone(next);
-    for (const c of diffCfg(old, draft)) {
-      if (c.path[0] !== "bots") {
-        const p = c.path.join(".");
-        setPath(out, p, clone(getPath(draft, p)));
-        continue;
-      }
-      out.bots = out.bots || [];
-      const di = (draft.bots || []).findIndex((b) => b.name === c.path[1]);
-      const oi = out.bots.findIndex((b) => b.name === c.path[1]);
-      if (c.path.length === 2) {
-        if (di >= 0 && oi < 0) out.bots.push(clone(draft.bots[di]));
-        else if (di < 0 && oi >= 0) out.bots.splice(oi, 1);
-      } else if (di >= 0 && oi >= 0) {
-        const p = c.path.slice(2).join(".");
-        setPath(out.bots[oi], p, clone(getPath(draft.bots[di], p)));
-      }
-    }
-    return out;
-  }
+  // The draft's edits on top of a newer config; lists such as allowFrom are merged entry by entry (see lib.ts)
+  const rebase = (old, next) => rebaseConfig(old, draft, next);
   const isDirty = () => changes().length > 0;
   function pathLabel(p) {
     if (p[0] === "bots") return "bots[" + p[1] + "]" + (p.length > 2 ? "." + p.slice(2).join(".") : "");
@@ -647,7 +691,7 @@ export function dashboardClient() {
   function modelOptions(e, firstLabel) {
     const cap = S.caps[e] || {};
     const opts = [["", firstLabel]];
-    for (const m of cap.models || []) opts.push([m.id, (m.label || m.id) + (m.isDefault ? L(" · CLI 默认", " · CLI default") : "")]);
+    for (const m of cap.models || []) opts.push([m.id, (m.label || m.id) + (m.isDefault ? L(" · 默认", " · default") : "")]);
     const custom = (draft && draft.engines && draft.engines[e] && draft.engines[e].customModels) || [];
     for (const m of custom) if (!opts.some((o) => o[0] === m.id)) opts.push([m.id, (m.label || m.id) + L(" · 自定义", " · custom")]);
     return opts;
@@ -703,21 +747,34 @@ export function dashboardClient() {
     if (PAGES[k].g === "cfg" && changes().some((c) => pageOfPath(c.path) === k)) return `<span class="nb dirty">•</span>`;
     return "";
   }
+  // Writes markup only when it differs from what was written last time. A poll that changed nothing then leaves
+  // the element alone: replacing it would drop a text selection, a scroll position, an open menu, and whatever
+  // the pointer was about to click. Values that change by themselves (elapsed time, uptime, memory) are left
+  // out of the markup as empty data-* placeholders, which updateLive() fills, so they do not defeat this.
+  // `force` is for renders after a user action, where what is in the page (typed text) may differ from the markup.
+  function setHtml(el, html, force) {
+    if (!el || (!force && el._html === html)) return false;
+    el._html = html;
+    el.innerHTML = html;
+    return true;
+  }
+  const gwOnline = () => !!(S.online && S.status && S.status.gateway);
   function renderSide() {
     const g = S.status && S.status.gateway;
     const online = S.online && g;
     const themes = [["system", "monitor", L("跟随系统", "System")], ["light", "sun", L("浅色", "Light")], ["dark", "moon", L("深色", "Dark")]];
-    $("#side").innerHTML = `
+    const html = `
       <div class="brand"><div class="logo">${ic("pocket")}</div><div><div class="bn">PocketAgent</div><div class="bs">${esc(location.host)}</div></div></div>
       <button class="sbtn" data-act="palette" title="${L("搜索或跳转", "Search or jump")} (⌘K)">${ic("search")}<span>${L("搜索或跳转", "Search or jump")}</span><span class="kbd">⌘K</span></button>
       <nav class="nav">${NAV.map(([, label, items]) => `<div class="ng"><div class="ng-t">${label()}</div>${items
         .map((k) => `<a class="ni${ui.route.page === k ? " on" : ""}" href="#/${k}" title="${esc(PAGES[k].t())}">${ic(PAGES[k].icon)}<span>${esc(PAGES[k].t())}</span>${navBadge(k)}</a>`)
         .join("")}</div>`).join("")}</nav>
       <div class="side-foot">
-        <div class="hl"><span class="dot ${online ? "ok" : "err"} pulse"></span><span>${online ? L("网关在线", "Gateway online") : S.loaded.status === undefined && S.online ? L("连接中…", "Connecting…") : L("网关离线", "Gateway offline")}</span><span class="muted" data-uptime>${online ? "· " + uptimeText() : ""}</span></div>
-        <div class="hs">${online ? `PID ${esc(g.pid)} · ${L("内存", "mem")} ${bytes(g.memory && g.memory.rss)}` : L("自动重试中", "Retrying")}</div>
+        <div class="hl"><span class="dot ${online ? "ok" : "err"} pulse"></span><span>${online ? L("网关在线", "Gateway online") : S.loaded.status === undefined && S.online ? L("连接中…", "Connecting…") : L("网关离线", "Gateway offline")}</span><span class="muted" data-uptime></span></div>
+        <div class="hs"${online ? " data-mem" : ""}>${online ? "" : L("自动重试中", "Retrying")}</div>
         <div class="fr"><div class="seg sm">${themes.map(([v, i, t]) => `<button class="${theme === v ? "on" : ""}" data-act="theme" data-v="${v}" title="${t}">${ic(i)}</button>`).join("")}</div><div class="seg sm"><button class="${lang === "zh" ? "on" : ""}" data-act="lang" data-v="zh">中</button><button class="${lang === "en" ? "on" : ""}" data-act="lang" data-v="en">EN</button></div></div>
       </div>`;
+    if (setHtml($("#side"), html)) updateLive();
   }
   function syncText() {
     if (!S.lastSync) return L("加载中…", "Loading…");
@@ -729,10 +786,18 @@ export function dashboardClient() {
     if ($("#body") && $("#body").querySelector(".menu:not([hidden])")) return false;
     const a = document.activeElement;
     if (!a || a === document.body || !$("#body").contains(a)) return true;
-    if (a.matches("[data-filter]")) return true;
+    // The search boxes and the message box keep their text in `ui` and get their caret back after a redraw,
+    // so new rows and new turns can appear while one of them has the focus
+    if (a.matches("[data-filter],#composer")) return true;
     return !a.matches("input,textarea,select");
   }
-  let lastRender = "";
+  // How to find the focused element again after a redraw: by its id, or, for a row reached with the keyboard,
+  // by its data-* attributes
+  function focusSel(el) {
+    if (el.id) return "#" + CSS.escape(el.id);
+    if (!el.hasAttribute("tabindex") || !(el.dataset.act || el.dataset.go)) return null;
+    return "[tabindex]" + Object.keys(el.dataset).map((k) => `[data-${k.replace(/[A-Z]/g, (c) => "-" + c.toLowerCase())}="${CSS.escape(el.dataset[k])}"]`).join("");
+  }
   function renderMain(force) {
     if (!$("#body")) return;
     if (!force && !canAutoRender()) {
@@ -748,7 +813,8 @@ export function dashboardClient() {
     const pg = $("#body > .page");
     const pgTop = pg && ui.lastPage === ui.route.page && !pg.dataset.keep ? pg.scrollTop : null;
     const a = document.activeElement;
-    const focus = a && a.id && $("#body").contains(a) ? { id: a.id, s: a.selectionStart, e: a.selectionEnd } : null;
+    const fsel = a && $("#body").contains(a) ? focusSel(a) : null;
+    const focus = fsel ? { sel: fsel, s: a.selectionStart, e: a.selectionEnd, top: a.scrollTop, left: a.scrollLeft } : null;
     let r;
     try {
       r = p.render(ui.route.args);
@@ -757,19 +823,19 @@ export function dashboardClient() {
       r = { html: `<div class="page"><div class="errbox">${ic("alert")}<div>${esc(err && err.stack ? err.stack : err)}</div></div></div>` };
     }
     const crumbs = [p.g === "op" ? L("运行", "Operate") : L("配置", "Configure")].concat(r.crumb || [p.t()]);
-    // A poll that changed nothing on this page leaves it alone: replacing it would drop a text selection,
-    // an open menu, and whatever the pointer was about to click
-    const sig = JSON.stringify([ui.route.page, crumbs, r.actions || "", S.online, r.html]);
-    if (!force && sig === lastRender && $("#body").firstChild) {
+    setHtml($("#top"), `<div class="crumb">${crumbs
+      .map((c, i) => (i === crumbs.length - 1 ? `<b>${esc(c)}</b>` : `<span>${esc(c)}</span><i>/</i>`))
+      .join("")}</div><div class="top-r">${r.actions || ""}${p.deps.length ? `<button class="sync" data-act="refresh" title="${L("立即刷新", "Refresh now")}"><span class="dot ${S.online ? "ok" : "err"}"></span><span data-sync></span></button>` : ""}</div>`, force);
+    setHtml($("#offline"), S.online ? "" : `<div class="offline">${ic("alert")}${L("连不上网关，显示的是上次拿到的数据，正在自动重试。", "Can't reach the gateway. Showing the last data received; retrying.")}</div>`);
+    if (!setHtml($("#body"), r.html, force)) {
       updateLive();
       return;
     }
-    lastRender = sig;
-    $("#top").innerHTML = `<div class="crumb">${crumbs
-      .map((c, i) => (i === crumbs.length - 1 ? `<b>${esc(c)}</b>` : `<span>${esc(c)}</span><i>/</i>`))
-      .join("")}</div><div class="top-r">${r.actions || ""}${p.deps.length ? `<button class="sync" data-act="refresh" title="${L("立即刷新", "Refresh now")}"><span class="dot ${S.online ? "ok" : "err"}"></span><span data-sync>${syncText()}</span></button>` : ""}</div>`;
-    $("#offline").innerHTML = S.online ? "" : `<div class="offline">${ic("alert")}${L("连不上网关，显示的是上次拿到的数据，正在自动重试。", "Can't reach the gateway. Showing the last data received; retrying.")}</div>`;
-    $("#body").innerHTML = r.html;
+    // Job logs are filled in here and then updated in place as they grow, so new output does not redraw the page
+    $$("pre[data-log]").forEach((pre) => {
+      const lg = ui.logs[pre.dataset.log];
+      pre.textContent = lg ? lg.text || L("（还没有输出）", "(no output yet)") : L("加载日志…", "Loading log…");
+    });
     $$("[data-keep]").forEach((el) => {
       const k = keep[el.dataset.keep];
       if (el.dataset.stick === "bottom" && (!k || k.bottom)) el.scrollTop = el.scrollHeight;
@@ -779,12 +845,15 @@ export function dashboardClient() {
     if (npg && pgTop !== null) npg.scrollTop = pgTop;
     ui.lastPage = ui.route.page;
     if (focus) {
-      const el = document.getElementById(focus.id);
+      const el = $(focus.sel, $("#body"));
       if (el) {
-        el.focus();
+        el.focus({ preventScroll: true });
         try {
           el.setSelectionRange(focus.s, focus.e);
         } catch {}
+        // After the caret: putting it back can scroll the box to it
+        el.scrollTop = focus.top;
+        el.scrollLeft = focus.left;
       }
     }
     if (r.after) r.after();
@@ -794,9 +863,13 @@ export function dashboardClient() {
     const set = (el, v) => {
       if (el.textContent !== v) el.textContent = v;
     };
+    const g = gwOnline() ? S.status.gateway : null;
+    const mem = (g && g.memory) || {};
     $$("[data-sync]").forEach((el) => set(el, syncText()));
-    $$("[data-uptime]").forEach((el) => set(el, S.status ? "· " + uptimeText() : ""));
+    $$("[data-uptime]").forEach((el) => set(el, g ? "· " + uptimeText() : ""));
     $$("[data-uptime-long]").forEach((el) => set(el, uptimeText(true)));
+    $$("[data-mem]").forEach((el) => set(el, g ? `PID ${g.pid} · ${L("内存", "mem")} ${bytes(mem.rss)}` : ""));
+    $$("[data-mem-long]").forEach((el) => set(el, `RSS ${bytes(mem.rss)} · heap ${bytes(mem.heapUsed)} / ${bytes(mem.heapTotal)}`));
     $$("[data-since]").forEach((el) => set(el, clock(Date.now() - Number(el.dataset.since))));
     $$("[data-ago]").forEach((el) => set(el, ago(Number(el.dataset.ago))));
     $$("[data-until]").forEach((el) => set(el, until(Number(el.dataset.until))));
@@ -832,6 +905,8 @@ export function dashboardClient() {
     ui.route = parseHash();
     ui.scrolledJob = false;
     ui.jobOpenFromRoute = null;
+    // Opening a skill reads its SKILL.md again (see pageSkills)
+    if (ui.route.page === "skills") ui.skillGen++;
     closeMenus();
     if (prev !== ui.route.page) {
       const b = $("#body");
@@ -861,6 +936,8 @@ export function dashboardClient() {
       wrap = document.createElement("div");
       wrap.className = "scrim";
       if (o.key) wrap.dataset.modal = o.key;
+      // A guarded modal asks before Escape or a click outside throws away what was typed into it
+      if (o.guard) wrap.dataset.guard = "1";
       layer.appendChild(wrap);
     }
     wrap.innerHTML = `<div class="modal ${o.size || ""}" role="dialog"><div class="mo-h"><div style="min-width:0"><h2>${o.title}</h2>${o.sub ? `<div class="sub">${o.sub}</div>` : ""}</div><div class="r">${o.headActions || ""}<button class="btn icon sm ghost" data-act="closeModal" title="${L("关闭", "Close")}">${ic("x")}</button></div></div><div class="mo-b${o.flush ? " flush" : ""}">${o.body}</div>${o.foot ? `<div class="mo-f">${o.foot}</div>` : ""}</div>`;
@@ -881,6 +958,24 @@ export function dashboardClient() {
     if (!layer.querySelector('[data-modal="files"]')) ui.fb = null;
   }
   const modalOpen = () => !!$("#layer").lastElementChild;
+  // Escape and a click outside: easy to do by accident, so a modal with edits in it asks first
+  async function dismissModal() {
+    const top = $("#layer").lastElementChild;
+    if (!top) return;
+    if (top.dataset.guard && top._edited) {
+      if (top._asking) return;
+      top._asking = true;
+      const back = document.activeElement;
+      const r = await confirmDialog({ title: L("放弃刚才的修改？", "Discard what you changed?"), body: L("这个窗口里改过的内容还没有保存，关闭后会丢失。", "What you changed in this window has not been saved and will be lost."), ok: L("放弃修改", "Discard"), danger: true });
+      top._asking = false;
+      if (!r) {
+        if (back && back.focus && top.contains(back)) back.focus();
+        return;
+      }
+      if ($("#layer").lastElementChild !== top) return;
+    }
+    closeModal();
+  }
   function confirmDialog(o) {
     return new Promise((resolve) => {
       const wrap = openModal({
@@ -922,7 +1017,7 @@ export function dashboardClient() {
           kind: "err", icon: "clock",
           k: n > 1 ? L(`定时任务连续失败 ${n} 次`, `Task failed ${n} times in a row`) : L("定时任务失败", "Task failed"),
           t: esc(j.name),
-          d: esc(j.state.lastError || (j.state.lastStatus === "timeout" ? L("运行超时", "Timed out") : L("运行失败", "Failed"))) + " · " + esc(ago(j.state.lastRunAt)),
+          d: esc(j.state.lastError || (j.state.lastStatus === "timeout" ? L("运行超时", "Timed out") : L("运行失败", "Failed"))) + ` · <span data-ago="${esc(j.state.lastRunAt)}"></span>`,
           a: `<a class="btn sm outline" href="#/cron/${enc(j.id)}">${L("查看运行记录", "Run history")}</a><button class="btn sm ghost" data-act="runCron" data-id="${esc(j.id)}"${j.running ? " disabled" : ""}>${ic("play")}${L("重跑", "Run again")}</button>`,
         });
       } else if (!j.enabled && j.state && j.state.pausedReason) {
@@ -936,7 +1031,7 @@ export function dashboardClient() {
       if (!jobFailed(j) || !j.finishedAt || Date.now() - j.finishedAt > 86400000) continue;
       items.push({
         kind: "err", icon: "term", k: L("后台作业失败", "Background job failed"), t: `#${esc(j.seq)} ${esc(j.title)}`,
-        d: (j.status === "timeout" ? L("超时", "Timed out") : j.status === "lost" ? L("进程丢失", "Process lost") : L("退出码 ", "Exit code ") + esc(j.exitCode ?? "?")) + " · " + esc(ago(j.finishedAt)) + (j.callback === "done" ? L(" · 结果已回传到聊天", " · result sent to the chat") : ""),
+        d: (j.status === "timeout" ? L("超时", "Timed out") : j.status === "lost" ? L("进程丢失", "Process lost") : L("退出码 ", "Exit code ") + esc(j.exitCode ?? "?")) + ` · <span data-ago="${j.finishedAt}"></span>` + (j.callback === "done" ? L(" · 结果已回传到聊天", " · result sent to the chat") : ""),
         a: `<a class="btn sm outline" href="#/jobs/${enc(j.id)}">${L("查看日志", "View log")}</a>`,
       });
     }
@@ -963,7 +1058,7 @@ export function dashboardClient() {
       <div class="st"><div class="st-l">${L("24 小时内活跃", "Active in 24h")}</div><div class="st-v">${active24}<small>${L("个会话", "sessions")}</small></div><div class="st-s">${L(`共 ${S.sessions.length} 个会话 · ${all.length} 个聊天`, `${S.sessions.length} sessions · ${all.length} chats`)}</div></div>
       <div class="st"><div class="st-l">${L("后台作业", "Background jobs")}</div><div class="st-v"${running ? ' style="color:var(--run)"' : ""}>${running}<small>${L("运行中", "running")}</small></div><div class="st-s">${L(`排队 ${queued} · 今天结束 ${doneToday} 个`, `${queued} queued · ${doneToday} finished today`)}</div></div>
       <div class="st"><div class="st-l">${L("定时任务", "Scheduled tasks")}</div><div class="st-v">${enabled.length}<small>/ ${S.cron.length} ${L("启用", "enabled")}</small></div><div class="st-s">${next[0] ? L("下一个 ", "Next ") + esc(fmtWhen(next[0].state.nextRunAt, S.cronTz)) : L("没有待运行的任务", "Nothing scheduled")}</div></div>
-      <div class="st"><div class="st-l">${L("工作区占用", "Workspace storage")}</div><div class="st-v">${esc(sz[0])}<small>${esc(sz[1] || "")}</small></div><div class="st-s">${L(`${S.workspaces.length} 个目录 · `, `${S.workspaces.length} folders · `)}${orphans ? `<a href="#/sessions" style="color:var(--warn)">${L(`${orphans} 个孤立目录`, `${orphans} orphaned`)}</a>` : L("无孤立目录", "none orphaned")}</div></div>
+      <div class="st"><div class="st-l">${L("工作区占用", "Workspace storage")}</div><div class="st-v">${esc(sz[0])}<small>${esc(sz[1] || "")}</small></div><div class="st-s">${L(`${S.workspaces.length} 个目录 · `, `${S.workspaces.length} ${S.workspaces.length === 1 ? "folder" : "folders"} · `)}${orphans ? `<a href="#/sessions" style="color:var(--warn)">${L(`${orphans} 个孤立目录`, `${orphans} orphaned`)}</a>` : L("无孤立目录", "none orphaned")}</div></div>
     </div>`;
 
     const recent = all.slice(0, 6).map((c) => {
@@ -974,11 +1069,12 @@ export function dashboardClient() {
       const last = turns[turns.length - 1];
       let prev = "";
       if (last) {
-        const rep = splitReply(last.text);
-        const txt = plain(rep ? rep.body : last.text || "");
+        const rep = splitReply(last.text, last.replyPrefix);
+        // Only the start is shown, so only the start is cleaned up (a reply can be very long)
+        const txt = plain(String(rep ? rep.body : last.text || "").slice(0, 800));
         prev = `<span class="who">${esc(last.role === "user" ? last.author || L("用户", "User") : botFace(c.botId))}：</span>${esc(txt.slice(0, 160))}`;
       } else if (!tc.loading) prev = `<span class="who">${L("还没有消息", "No messages yet")}</span>`;
-      return `<a class="cr" href="#/sessions/${enc(c.botId)}/${enc(c.chatId)}">${chn(c.channelType)}<div class="cr-b"><div class="cr-t"><b>${chatTitleHtml(c.botId, c.chatId, c.channelType)}</b>${eng(s.activeEngine)}<span class="muted ell">${esc(c.botName)} · #${esc(s.sessionNum)}</span></div><div class="cr-p">${prev}</div></div><span class="cr-time" data-ago="${c.last}">${esc(ago(c.last))}</span></a>`;
+      return `<a class="cr" href="#/sessions/${enc(c.botId)}/${enc(c.chatId)}">${chn(c.channelType)}<div class="cr-b"><div class="cr-t"><b>${chatTitleHtml(c.botId, c.chatId, c.channelType)}</b>${eng(s.activeEngine)}<span class="muted ell">${esc(c.botName)} · #${esc(s.sessionNum)}</span></div><div class="cr-p">${prev}</div></div><span class="cr-time" data-ago="${c.last}"></span></a>`;
     });
 
     const upcoming = next.slice(0, 5).map((j) => {
@@ -996,7 +1092,7 @@ export function dashboardClient() {
     });
 
     const de = defaultEngine();
-    const head = `<div class="ph"><div><h1>${L("概览", "Overview")}</h1><p>${S.loaded.status ? L(`${onlineBots} 个 Bot 在线 · 默认引擎 `, `${onlineBots} bots online · default engine `) + eng(de) + L(" · 网关已运行 ", " · up ") + `<span data-uptime-long>${uptimeText(true)}</span>` : L("正在连接网关…", "Connecting to the gateway…")}</p></div></div>`;
+    const head = `<div class="ph"><div><h1>${L("概览", "Overview")}</h1><p>${S.loaded.status ? L(`${onlineBots} 个 Bot 在线 · 默认引擎 `, `${onlineBots} ${onlineBots === 1 ? "bot" : "bots"} online · default engine `) + eng(de) + L(" · 网关已运行 ", " · up ") + `<span data-uptime-long></span>` : L("正在连接网关…", "Connecting to the gateway…")}</p></div></div>`;
     return {
       html: `<div class="page">${head}${attn}${stats}<div class="ovg">
         <div class="card"><div class="card-h"><h3>${L("最近对话", "Recent conversations")}</h3><div class="r"><a class="btn xs ghost" href="#/sessions">${L("全部会话", "All sessions")}${ic("right")}</a></div></div><div>${recent.join("") || `<div class="empty">${L("还没有任何对话", "No conversations yet")}</div>`}</div></div>
@@ -1027,7 +1123,14 @@ export function dashboardClient() {
       const hay = [chatText(c.botId, c.chatId, c.channelType), c.chatId, c.botName].concat(c.sessions.map((s) => s.sessionId + " " + (s.title || "") + " " + s.activeEngine)).join(" ").toLowerCase();
       return hay.includes(q);
     });
-    let cur = args[0] ? all.find((c) => c.botId === args[0] && c.chatId === args[1]) : list[0] || all[0];
+    let cur;
+    if (args[0]) cur = all.find((c) => c.botId === args[0] && c.chatId === args[1]);
+    else {
+      // No chat in the address: show the first one, then stay on it. The list is sorted by activity, so
+      // following "the first row" would switch the transcript and the message box whenever another chat got a message.
+      cur = all.find((c) => c.key === ui.sesAuto) || list[0] || all[0];
+    }
+    if (cur) ui.sesAuto = cur.key;
     const cnt = (ch) => all.filter((c) => ch === "all" || c.channelType === ch).length;
     const groups = [];
     let lastB = null;
@@ -1036,7 +1139,7 @@ export function dashboardClient() {
       if (b !== lastB) groups.push(`<div class="sl-g">${b}</div>`);
       lastB = b;
       const s = c.active;
-      groups.push(`<a class="si${cur && cur.key === c.key ? " on" : ""}" href="#/sessions/${enc(c.botId)}/${enc(c.chatId)}">${chn(c.channelType)}<div class="si-t">${chatTitleHtml(c.botId, c.chatId, c.channelType)}</div><span class="si-time" data-ago="${c.last}">${esc(ago(c.last))}</span><div class="si-m">${esc(c.botName)}${eng(s.activeEngine)}#${esc(s.sessionNum)} · ${L(`${s.turnCount} 轮`, `${s.turnCount} turns`)}${c.sessions.length > 1 ? `<span class="ns">${L(`${c.sessions.length} 个会话`, `${c.sessions.length} sessions`)}</span>` : ""}</div></a>`);
+      groups.push(`<a class="si${cur && cur.key === c.key ? " on" : ""}" href="#/sessions/${enc(c.botId)}/${enc(c.chatId)}">${chn(c.channelType)}<div class="si-t">${chatTitleHtml(c.botId, c.chatId, c.channelType)}</div><span class="si-time" data-ago="${c.last}"></span><div class="si-m">${esc(c.botName)}${eng(s.activeEngine)}#${esc(s.sessionNum)} · ${L(`${s.turnCount} 轮`, `${s.turnCount} turns`)}${c.sessions.length > 1 ? `<span class="ns">${L(`${c.sessions.length} 个会话`, `${c.sessions.length} sessions`)}</span>` : ""}</div></a>`);
     }
     const orphans = S.workspaces.filter((w) => !w.isKnownSession);
     const botOpts = [["", L("全部 Bot", "All bots")]].concat(botsRt().map((b) => [b.botId, b.name]));
@@ -1050,12 +1153,12 @@ export function dashboardClient() {
         <select class="app-input sm" data-filter="ses.bot">${botOpts.map(([v, t]) => `<option value="${esc(v)}"${f.bot === v ? " selected" : ""}>${esc(t)}</option>`).join("")}</select>
       </div>
       <div class="sl-items" data-keep="sl">${!S.loaded.sessions ? `<div class="empty">${L("加载中…", "Loading…")}</div>` : groups.join("") || `<div class="empty">${all.length ? L("没有匹配的聊天", "No matching chats") : L("还没有会话。在 Telegram 或 Discord 里给 Bot 发条消息就会出现在这里。", "No sessions yet. Message a bot on Telegram or Discord and it shows up here.")}</div>`}</div>
-      <div class="sl-foot">${ic("folder")}${orphans.length ? `<a data-act="orphans" style="color:var(--warn)">${L(`孤立工作区 ${orphans.length} 个`, `${orphans.length} orphaned workspaces`)}</a>` : L("孤立工作区 0 个", "No orphaned workspaces")}</div>
+      <div class="sl-foot">${ic("folder")}${orphans.length ? `<a tabindex="0" data-act="orphans" style="color:var(--warn)">${L(`孤立工作区 ${orphans.length} 个`, `${orphans.length} orphaned workspaces`)}</a>` : L("孤立工作区 0 个", "No orphaned workspaces")}</div>
     </section>`;
 
     if (!cur) {
       return {
-        html: `<div class="ses norail">${left}<section class="conv"><div class="empty" style="margin:auto">${args[0] ? `<b>${L("找不到这个聊天", "Chat not found")}</b>${L("它可能已经被删除。", "It may have been deleted.")}` : S.loaded.sessions ? L("选择左侧的一个聊天", "Pick a chat on the left") : ""}</div></section></div>`,
+        html: `<div class="ses norail">${left}<section class="conv"><div class="empty" style="margin:auto">${!S.loaded.sessions ? `<span class="spin"></span>` : args[0] ? `<b>${L("找不到这个聊天", "Chat not found")}</b>${L("它可能已经被删除。", "It may have been deleted.")}` : L("选择左侧的一个聊天", "Pick a chat on the left")}</div></section></div>`,
       };
     }
     const sel = cur.sessions.find((s) => s.sessionId === ui.sesSel[cur.key]) || cur.active;
@@ -1077,7 +1180,7 @@ export function dashboardClient() {
     let msgs;
     if (tc.err && !tc.data) msgs = `<div class="errbox" style="margin-top:16px">${ic("alert")}<div>${esc(tc.err)}</div></div>`;
     else if (!tc.data) msgs = `<div class="empty"><span class="spin"></span></div>`;
-    else msgs = transcript(sel, turns, cur);
+    else msgs = transcriptHtml(sel, tc.data, cur);
 
     const more = menu(`<button class="btn icon sm ghost" title="${L("更多", "More")}">${ic("more")}</button>`, [
       mi("plus", L("在这个聊天新建会话", "New session in this chat"), `data-act="newSession" data-bot="${esc(cur.botId)}" data-chat="${esc(cur.chatId)}"`),
@@ -1104,7 +1207,7 @@ export function dashboardClient() {
     if (s.workspaceExists) {
       const fc = ensure(ui.files, s.workspacePath + "|", (s.workspaceFileCount || 0) + "|" + (s.workspaceSizeBytes || 0), () => api(`/api/workspaces/files?path=${enc(s.workspacePath)}`).then((d) => d.files || []));
       const fl = fc.data || [];
-      files = fl.slice(0, 12).map((x) => `<a class="fl" data-act="files" data-path="${esc(s.workspacePath)}" data-sub="${x.isDir ? esc(x.relPath) : ""}" data-file="${x.isDir ? "" : esc(x.relPath)}">${ic(x.isDir ? "folder" : "file")}<b>${esc(x.name)}</b><span>${x.isDir ? "" : bytes(x.size)}</span></a>`).join("") + (fl.length > 12 ? `<a class="fl" data-act="files" data-path="${esc(s.workspacePath)}"><b class="muted">${L(`还有 ${fl.length - 12} 项…`, `${fl.length - 12} more…`)}</b></a>` : "") || (fc.loading ? `<div class="empty-s">${L("加载中…", "Loading…")}</div>` : `<div class="empty-s">${L("空目录", "Empty")}</div>`);
+      files = fl.slice(0, 12).map((x) => `<a class="fl" tabindex="0" data-act="files" data-path="${esc(s.workspacePath)}" data-sub="${x.isDir ? esc(x.relPath) : ""}" data-file="${x.isDir ? "" : esc(x.relPath)}">${ic(x.isDir ? "folder" : "file")}<b>${esc(x.name)}</b><span>${x.isDir ? "" : bytes(x.size)}</span></a>`).join("") + (fl.length > 12 ? `<a class="fl" tabindex="0" data-act="files" data-path="${esc(s.workspacePath)}"><b class="muted">${L(`还有 ${fl.length - 12} 项…`, `${fl.length - 12} more…`)}</b></a>` : "") || (fc.loading ? `<div class="empty-s">${L("加载中…", "Loading…")}</div>` : `<div class="empty-s">${L("空目录", "Empty")}</div>`);
     }
     const relCron = S.cron.filter((j) => j.botId === cur.botId && j.chatId === cur.chatId);
     const relJobs = S.jobs.filter((j) => j.botId === cur.botId && j.chatId === cur.chatId).sort((a, b) => b.createdAt - a.createdAt).slice(0, 5);
@@ -1116,7 +1219,7 @@ export function dashboardClient() {
           <dt>${L("推理强度", "Effort")}</dt><dd>${esc(s.effort || L("默认", "default"))}</dd>
           <dt>${L("轮次", "Turns")}</dt><dd>${esc(s.turnCount)}</dd>
           <dt>${L("开始", "Started")}</dt><dd>${esc(fmtWhen(s.createdAt))}</dd>
-          <dt>${L("最近活动", "Last active")}</dt><dd data-ago="${s.lastActiveAt}">${esc(ago(s.lastActiveAt))}</dd>
+          <dt>${L("最近活动", "Last active")}</dt><dd data-ago="${s.lastActiveAt}"></dd>
           <dt>${L("会话 ID", "Session ID")}</dt><dd><span class="mono">${esc(s.sessionId.slice(0, 8))}…${esc(s.sessionId.slice(-4))}</span>${copyBtn(s.sessionId)}</dd>
         </dl></div>
       <div class="rs"><div class="rs-h">${L("工作区", "Workspace")}${s.workspaceExists ? `<span class="muted">${L(`${s.workspaceFileCount || 0} 个文件`, `${s.workspaceFileCount || 0} files`)} · ${bytes(s.workspaceSizeBytes)}</span><div class="r">${copyBtn(s.workspacePath, L("复制路径", "Copy path"))}<button class="copy" data-act="files" data-path="${esc(s.workspacePath)}" title="${L("浏览文件", "Browse files")}">${ic("folder")}</button></div>` : ""}</div>${s.workspaceExists ? files : `<div class="empty-s">${L("还没有创建工作区目录", "No workspace folder yet")}</div>`}</div>
@@ -1124,13 +1227,21 @@ export function dashboardClient() {
         .map((j) => `<a class="rel" href="#/cron/${enc(j.id)}">${ic("clock")}<div style="min-width:0"><b>${esc(j.name)}</b><div class="muted" style="font-size:11.5px">${esc(cronSched(j).main)}${j.enabled && j.state.nextRunAt ? " · " + esc(fmtWhen(j.state.nextRunAt, S.cronTz)) : ""}</div></div><span class="r">${cronPill(j)}</span></a>`)
         .join("") || `<div class="empty-s">${L("没有", "None")}</div>`}</div>
       <div class="rs"><div class="rs-h">${L("此聊天的后台作业", "Jobs in this chat")}</div>${relJobs
-        .map((j) => `<a class="rel" href="#/jobs/${enc(j.id)}">${jobIcon(j)}<div style="min-width:0"><b>#${esc(j.seq)} ${esc(j.title)}</b><div class="muted" style="font-size:11.5px">${esc(ago(j.finishedAt || j.startedAt || j.createdAt))}</div></div></a>`)
+        .map((j) => `<a class="rel" href="#/jobs/${enc(j.id)}">${jobIcon(j)}<div style="min-width:0"><b>#${esc(j.seq)} ${esc(j.title)}</b><div class="muted" style="font-size:11.5px" data-ago="${j.finishedAt || j.startedAt || j.createdAt}"></div></div></a>`)
         .join("") || `<div class="empty-s">${L("没有", "None")}</div>`}</div>
       <div class="rs" style="border-bottom:0"><button class="btn sm ghost danger" style="margin-left:-8px" data-act="delSession" data-sid="${esc(s.sessionId)}" data-key="${esc(cur.key)}">${ic("trash")}${L("删除这个会话…", "Delete this session…")}</button></div>
     </aside>`;
     return { crumb: [L("会话", "Sessions"), title.text], html: `<div class="ses${ui.rail ? " showrail" : ""}">${left}${conv}${rail}</div>` };
   }
 
+  // The transcript is the expensive part of the Sessions page, and most redraws (a key in the search box, a
+  // poll) do not change it. Keep the last one while everything it is built from is the same.
+  let transcriptMemo = { data: null, key: "", html: "" };
+  function transcriptHtml(sess, data, chat) {
+    const key = [lang, sess.sessionId, sess.sessionNum, sess.createdAt, sess.activeEngine, chat.channelType, botFace(chat.botId), tzParts(Date.now()).day].join("|");
+    if (transcriptMemo.data !== data || transcriptMemo.key !== key) transcriptMemo = { data, key, html: transcript(sess, data.turns || [], chat) };
+    return transcriptMemo.html;
+  }
   function transcript(sess, turns, chat) {
     if (!turns.length) return `<div class="empty" style="margin:auto">${L("这个会话还没有对话", "No messages in this session yet")}</div>`;
     const out = [];
@@ -1161,13 +1272,13 @@ export function dashboardClient() {
       const time = t.ts ? hhmm(tzParts(t.ts)) : "";
       if (t.role === "user") {
         prevUserTs = t.ts;
-        const rep = splitReply(t.text);
+        const rep = splitReply(t.text, t.replyPrefix);
         const who = t.author || L("用户", "User");
         out.push(`<div class="msg u"><div class="av" style="--h:${hue(who)}">${initial(who)}</div><div class="mb"><div class="mh"><b>${esc(who)}</b><span>${esc(time)}</span></div>${rep ? `<div class="reply">${ic("reply")}<span>${L("回复 ", "Reply to ")}${esc(rep.who)}${rep.who ? "：" : ""}${esc(plain(rep.quote))}</span></div>` : ""}<div class="mt">${esc(rep ? rep.body : t.text || "")}</div></div></div>`);
       } else if (t.role === "assistant") {
         const took = prevUserTs && t.ts ? t.ts - prevUserTs : null;
         prevUserTs = null;
-        out.push(`<div class="msg a"><div class="av bot">${ic("pocket")}</div><div class="mb"><div class="mh"><b>${esc(face)}</b>${eng(t.engine)}<span>${esc(time)}${took && took > 0 ? L(" · 用时 ", " · took ") + esc(dur(took)) : ""}</span></div><div class="mbody md">${renderRich(t.text || "")}</div></div></div>`);
+        out.push(`<div class="msg a"><div class="av bot">${ic("pocket")}</div><div class="mb"><div class="mh"><b>${esc(face)}</b>${eng(t.engine)}<span>${esc(time)}${took && took > 0 ? L(" · 用时 ", " · took ") + esc(dur(took)) : ""}</span></div><div class="mbody md">${renderRich(t.text || "", chat.channelType)}</div></div></div>`);
       } else {
         out.push(`<div class="sys"><span>${ic("info")}${esc(t.text || t.role)}</span></div>`);
       }
@@ -1189,7 +1300,10 @@ export function dashboardClient() {
       return true;
     };
     const list = all.filter(match);
-    const sel = (args[0] && S.cron.find((j) => j.id === args[0])) || list[0] || null;
+    // Without a task in the address the first row is shown, and then kept: the order follows the next run time,
+    // and the detail pane (Run now, Delete) must not move to another task by itself
+    const sel = (args[0] && S.cron.find((j) => j.id === args[0])) || S.cron.find((j) => j.id === ui.cronAuto) || list[0] || null;
+    ui.cronAuto = sel ? sel.id : null;
     const n = { all: S.cron.length, enabled: S.cron.filter((j) => j.enabled).length, paused: S.cron.filter((j) => !j.enabled).length, attn: S.cron.filter(cronAttention).length };
     const tzNote = S.cronTz ? `<span class="tz">${ic("globe")}${L("时间按 ", "Times in ")}${esc(S.cronTz)}${L(" 显示", "")}</span>` : "";
     const botOpts = [["", L("全部 Bot", "All bots")]].concat(botsRt().map((b) => [b.botId, b.name]));
@@ -1199,18 +1313,18 @@ export function dashboardClient() {
       let next;
       if (j.running) next = `<span class="l1">${cronPill(j)}</span><span>${L("开始于 ", "since ")}${esc(fmtWhen(st.lastRunAt, S.cronTz))}</span>`;
       else if (!j.enabled) next = `<b style="font-weight:500">—</b><span>${st.pausedReason ? L("自动暂停", "Auto-paused") : L("已暂停", "Paused")}</span>`;
-      else if (st.nextRunAt) next = `<b data-until="${st.nextRunAt}">${esc(until(st.nextRunAt))}</b><span>${esc(fmtWhen(st.nextRunAt, S.cronTz))}</span>`;
+      else if (st.nextRunAt) next = `<b data-until="${st.nextRunAt}"></b><span>${esc(fmtWhen(st.nextRunAt, S.cronTz))}</span>`;
       else next = `<b style="font-weight:500">—</b><span>${L("不会再运行", "Won't run again")}</span>`;
       let last;
       if (!st.lastRunAt) last = `<span class="l1">${runPill()}</span>`;
       else {
         const fails = st.consecutiveFailures || 0;
-        last = `<span class="l1">${runPill(st.lastStatus)}<span data-ago="${st.lastRunAt}">${esc(ago(st.lastRunAt))}</span></span><span${cronFailed(j) && fails > 1 ? ' style="color:var(--err)"' : ""}>${cronFailed(j) && fails > 1 ? L(`连续失败 ${fails} 次`, `${fails} failures in a row`) : st.lastStatus === "silent" ? L("无新内容，未发消息", "Nothing to post") : (st.lastDurationMs !== undefined ? esc(dur(st.lastDurationMs)) + " · " : "") + L(`共 ${st.runCount || 0} 次`, `${st.runCount || 0} runs`)}</span>`;
+        last = `<span class="l1">${runPill(st.lastStatus)}<span data-ago="${st.lastRunAt}"></span></span><span${cronFailed(j) && fails > 1 ? ' style="color:var(--err)"' : ""}>${cronFailed(j) && fails > 1 ? L(`连续失败 ${fails} 次`, `${fails} failures in a row`) : st.lastStatus === "silent" ? L("无新内容，未发消息", "Nothing to post") : (st.lastDurationMs !== undefined ? esc(dur(st.lastDurationMs)) + " · " : "") + L(`共 ${st.runCount || 0} 次`, `${st.runCount || 0} runs`)}</span>`;
       }
       const sub = !j.enabled && st.pausedReason
         ? `<span class="pause">${ic("alert")}${esc(st.pausedReason)}</span>`
         : `<span>${chn(j.channelType)}${esc(chatText(j.botId, j.chatId, j.channelType))} · ${esc(botName(j.botId))}</span>`;
-      return `<div class="tr${sel && sel.id === j.id ? " sel" : ""}${j.enabled ? "" : " off"}" data-go="cron|${esc(j.id)}"><span><button class="sw${j.enabled ? " on" : ""}" data-act="toggleCron" data-id="${esc(j.id)}" title="${j.enabled ? L("暂停", "Pause") : L("启用", "Enable")}"></button></span><div class="c2"><b>${esc(j.name)}</b>${sub}</div><div class="c2"><b${sc.raw ? ' class="mono" style="font-size:12.5px"' : ""}>${esc(sc.main)}</b><span class="mono">${esc(sc.sub)}</span></div><div class="c2">${next}</div><div class="c2">${last}</div></div>`;
+      return `<div class="tr${sel && sel.id === j.id ? " sel" : ""}${j.enabled ? "" : " off"}" tabindex="0" data-go="cron|${esc(j.id)}"><span><button class="sw${j.enabled ? " on" : ""}" data-act="toggleCron" data-id="${esc(j.id)}" title="${j.enabled ? L("暂停", "Pause") : L("启用", "Enable")}"></button></span><div class="c2"><b>${esc(j.name)}</b>${sub}</div><div class="c2"><b${sc.raw ? ' class="mono" style="font-size:12.5px"' : ""}>${esc(sc.main)}</b><span class="mono">${esc(sc.sub)}</span></div><div class="c2">${next}</div><div class="c2">${last}</div></div>`;
     });
     const table = `<div class="card tbl cron-t" data-keep="cron-t"><div class="th"><span></span><span>${L("任务", "Task")}</span><span>${L("计划", "Schedule")}</span><span>${L("下次运行", "Next run")}</span><span>${L("上次运行", "Last run")}</span></div>${rows.join("") || `<div class="empty">${!S.loaded.cron ? L("加载中…", "Loading…") : S.cron.length ? L("没有匹配的任务", "No matching tasks") : `<b>${L("还没有定时任务", "No scheduled tasks yet")}</b>${L("可以在这里新建，也可以直接在聊天里让 Agent 帮你建。", "Create one here, or just ask the agent in a chat.")}<br><button class="btn primary" data-act="newCron">${ic("plus")}${L("新建任务", "New task")}</button>`}</div>`}</div>`;
     const det = sel ? cronDetail(sel) : `<aside class="card det"><div class="empty" style="margin:auto">${L("选择一个任务查看运行记录", "Pick a task to see its runs")}</div></aside>`;
@@ -1250,7 +1364,7 @@ export function dashboardClient() {
         body = `<div class="strip-row">${L("最近 14 次", "Last 14")}<div class="strip">${pads}${last14.map((r) => `<i class="${cls(r.status)}${runKey(r) === selNum ? " cur" : ""}" data-act="cronRun" data-id="${esc(j.id)}" data-n="${esc(runKey(r))}" title="#${r.runNum} ${esc(fullDate(r.startedAt, S.cronTz))}"></i>`).join("")}</div><span style="margin-left:auto">${counted.length ? L("成功率 ", "Success ") + Math.round((okN / counted.length) * 100) + "%" : ""}</span></div>` +
           runs.slice(0, 30).map((r) => {
             const open = runKey(r) === selNum;
-            const head = `<div class="run-h" data-act="cronRun" data-id="${esc(j.id)}" data-n="${esc(runKey(r))}">${runPill(r.status)}<b>#${r.runNum}</b><span>${esc(fmtWhen(r.startedAt, S.cronTz))} · ${r.trigger === "manual" ? L("手动", "manual") : L("计划", "scheduled")}</span><span class="r">${r.status === "skipped" ? "" : esc(clock(r.finishedAt - r.startedAt))}</span></div>`;
+            const head = `<div class="run-h" tabindex="0" data-act="cronRun" data-id="${esc(j.id)}" data-n="${esc(runKey(r))}">${runPill(r.status)}<b>#${r.runNum}</b><span>${esc(fmtWhen(r.startedAt, S.cronTz))} · ${r.trigger === "manual" ? L("手动", "manual") : L("计划", "scheduled")}</span><span class="r">${r.status === "skipped" ? "" : esc(clock(r.finishedAt - r.startedAt))}</span></div>`;
             return `<div class="run${open ? " sel" : ""}">${head}${open ? `<div class="run-x">${runBody(r)}</div>` : ""}</div>`;
           }).join("");
       }
@@ -1281,7 +1395,7 @@ export function dashboardClient() {
         ${notes}
         <div class="det-a"><button class="btn sm primary" data-act="runCron" data-id="${esc(j.id)}"${j.running ? " disabled" : ""}>${j.running ? `<span class="spin" style="width:12px;height:12px"></span>${L("运行中", "Running")}` : ic("play") + L("立即运行", "Run now")}</button><button class="btn sm outline" data-act="editCron" data-id="${esc(j.id)}">${ic("pencil")}${L("编辑", "Edit")}</button>${ws ? `<button class="btn sm outline" data-act="files" data-path="${esc(ws.path)}">${ic("folder")}${L("工作区", "Folder")}</button>` : ""}<span style="margin-left:auto">${menu(`<button class="btn icon sm ghost">${ic("more")}</button>`, [mi("copy", L("复制提示词", "Copy prompt"), `data-act="copy" data-text="${esc(j.prompt)}"`), `<div class="sep"></div>`, mi("trash", L("删除任务…", "Delete task…"), `data-act="delCron" data-id="${esc(j.id)}"`, true)], true)}</span></div>
         <div class="tabs">${[["runs", L("运行记录", "Runs"), st.runCount || 0], ["prompt", L("提示词", "Prompt")], ["info", L("详情", "Details")]]
-          .map(([v, t, c]) => `<a class="${tab === v ? "on" : ""}" data-act="cronTab" data-v="${v}">${t}${c !== undefined ? ` <i>${c}</i>` : ""}</a>`)
+          .map(([v, t, c]) => `<a class="${tab === v ? "on" : ""}" tabindex="0" data-act="cronTab" data-v="${v}">${t}${c !== undefined ? ` <i>${c}</i>` : ""}</a>`)
           .join("")}</div>
       </div>
       <div class="det-b" data-keep="cron-det-${esc(j.id)}-${tab}">${body}</div>
@@ -1329,7 +1443,7 @@ export function dashboardClient() {
       const who = j.requester && j.requester.senderName ? esc(j.requester.senderName) + L(" 发起", "") : "";
       return `<div class="job" id="job-${esc(j.id)}">
         <div class="jh">${jobIcon(j)}<div class="jt"><b><span class="n">#${esc(j.seq)}</span>${esc(j.title)}</b><div>${chn(j.channelType)}${esc(chatText(j.botId, j.chatId, j.channelType))} · ${esc(j.bot_name || botName(j.botId))}${who ? " · " + who : ""}${j.startedAt ? " · " + esc(fmtWhen(j.startedAt)) + L(" 开始", "") : ""}</div></div>
-        ${j.status === "running" ? `<div class="jclock"><div data-since="${j.startedAt || j.createdAt}">${clock(Date.now() - (j.startedAt || j.createdAt))}</div><span>${j.timeoutMs ? L("上限 ", "limit ") + esc(dur(j.timeoutMs)) : ""}</span></div>` : `<div class="jclock q"><div>${L("排队中", "Queued")}</div><span data-ago="${j.createdAt}">${esc(ago(j.createdAt))}</span></div>`}
+        ${j.status === "running" ? `<div class="jclock"><div data-since="${j.startedAt || j.createdAt}"></div><span>${j.timeoutMs ? L("上限 ", "limit ") + esc(dur(j.timeoutMs)) : ""}</span></div>` : `<div class="jclock q"><div>${L("排队中", "Queued")}</div><span data-ago="${j.createdAt}"></span></div>`}
         <button class="btn sm outline danger" data-act="cancelJob" data-id="${esc(j.id)}">${L("取消作业", "Cancel")}</button></div>
         <div class="jcmd" title="${esc(j.command)}"><span class="p">$</span>${esc(j.command)} <span class="muted">· cwd ${esc(j.cwd)}</span></div>
         ${termHtml(j)}
@@ -1339,7 +1453,7 @@ export function dashboardClient() {
     const rows = done.map((j) => {
       const open = ui.jobOpen === j.id;
       if (open) needLog(j.id);
-      const row = `<div class="tr${open ? " sel" : ""}" data-act="toggleJob" data-id="${esc(j.id)}">${jobIcon(j)}<div class="c2"><b><span class="mono muted" style="font-size:12px">#${esc(j.seq)}</span> ${esc(j.title)}</b><span class="mono">${esc(j.command)}</span></div><div class="c2"><span class="l1">${chn(j.channelType)}${esc(chatText(j.botId, j.chatId, j.channelType))}</span><span>${esc(j.bot_name || botName(j.botId))}</span></div><span class="tnum">${j.elapsed_seconds !== undefined ? esc(dur(j.elapsed_seconds * 1000)) : "—"}</span><span>${jobResult(j)}</span>${callbackHtml(j)}<span class="muted" style="font-size:12px" data-ago="${j.finishedAt || j.createdAt}">${esc(ago(j.finishedAt || j.createdAt))}</span></div>`;
+      const row = `<div class="tr${open ? " sel" : ""}" tabindex="0" data-act="toggleJob" data-id="${esc(j.id)}">${jobIcon(j)}<div class="c2"><b><span class="mono muted" style="font-size:12px">#${esc(j.seq)}</span> ${esc(j.title)}</b><span class="mono">${esc(j.command)}</span></div><div class="c2"><span class="l1">${chn(j.channelType)}${esc(chatText(j.botId, j.chatId, j.channelType))}</span><span>${esc(j.bot_name || botName(j.botId))}</span></div><span class="tnum">${j.elapsed_seconds !== undefined ? esc(dur(j.elapsed_seconds * 1000)) : "—"}</span><span>${jobResult(j)}</span>${callbackHtml(j)}<span class="muted" style="font-size:12px" data-ago="${j.finishedAt || j.createdAt}"></span></div>`;
       if (!open) return row;
       const meta = [
         [L("开始", "Started"), fullDate(j.startedAt)], [L("结束", "Finished"), fullDate(j.finishedAt)], [L("退出码", "Exit code"), j.exitCode ?? "—"], ["PID", j.pid || "—"],
@@ -1376,10 +1490,9 @@ export function dashboardClient() {
     };
   }
   function termHtml(j) {
-    const lg = ui.logs[j.id];
     const live = jobActive(j);
     const follow = ui.follow[j.id] !== false;
-    return `<div class="term-wrap"><div class="term-bar">${live ? `<button data-act="follow" data-id="${esc(j.id)}" class="${follow ? "" : "off"}"><i></i>${follow ? L("跟随输出", "Following") : L("已暂停跟随", "Paused")}</button>` : ""}<span>${L("最近 300 行", "Last 300 lines")}</span></div><pre class="term" data-log="${esc(j.id)}" data-keep="log-${esc(j.id)}"${live && follow ? ' data-stick="bottom"' : ""}>${lg ? esc(lg.text || L("（还没有输出）", "(no output yet)")) : L("加载日志…", "Loading log…")}</pre></div>`;
+    return `<div class="term-wrap"><div class="term-bar">${live ? `<button data-act="follow" data-id="${esc(j.id)}" class="${follow ? "" : "off"}"><i></i>${follow ? L("跟随输出", "Following") : L("已暂停跟随", "Paused")}</button>` : ""}<span>${L("最近 300 行", "Last 300 lines")}</span></div><pre class="term" data-log="${esc(j.id)}" data-keep="log-${esc(j.id)}"${live && follow ? ' data-stick="bottom"' : ""}></pre></div>`;
   }
   const logBusy = {};
   function fetchLog(id) {
@@ -1431,7 +1544,7 @@ export function dashboardClient() {
       } else soul = `<span class="muted">${L("Bot 运行后可设置", "After the bot starts")}</span>`;
       const model = [b.model, b.effort].filter(Boolean).join(" · ");
       return `<div class="card bc${editing === i ? " sel" : ""}">
-        <div class="bc-h">${chn(b.channel)}<div style="min-width:0"><b class="ell">${esc(b.name)}</b><span>${rt ? (rt.username ? esc(String(rt.username).startsWith("@") || dc ? rt.username : "@" + rt.username) : "") : L("未运行（保存后启动）", "Not running (starts after save)")}</span></div>${rt ? `<span class="pill ok">${L("在线", "Online")}</span>` : `<span class="pill nodot">${L("未运行", "Stopped")}</span>`}</div>
+        <div class="bc-h">${chn(b.channel)}<div style="min-width:0"><b class="ell">${esc(b.name)}</b><span>${rt ? (rt.username ? esc(String(rt.username).startsWith("@") || dc ? rt.username : "@" + rt.username) : "") : L("未运行（保存后启动）", "Not running (starts after save)")}</span></div>${rt ? (rt.status === "online" ? `<span class="pill ok">${L("在线", "Online")}</span>` : `<span class="pill err" title="${L("还没连上平台：检查 token 和网络，网关会自动重试", "Not connected to the platform yet: check the token and the network; the gateway keeps trying")}">${L("未连接", "Not connected")}</span>`) : `<span class="pill nodot">${L("未运行", "Stopped")}</span>`}</div>
         <dl class="bc-b"><dt>${L("默认执行", "Runs on")}</dt><dd>${b.engine ? eng(b.engine) : eng(de) + `<span class="muted">${L("· 跟随全局", "· global default")}</span>`}${model ? `<span class="muted">· ${esc(model)}</span>` : ""}</dd>
           <dt>${L("访问", "Access")}</dt><dd>${L("私聊 ", "DM ")}${esc(policyName(b.dmPolicy || (draft.auth && draft.auth.defaultPolicy) || "pairing"))} · ${dc ? L("频道 ", "Channels ") : L("群组 ", "Groups ")}${esc(policyName(b.groupPolicy || (draft.auth && draft.auth.defaultPolicy) || "pairing"))}</dd>
           <dt>${L("已授权", "Allowed")}</dt><dd>${L(`${(b.allowFrom || []).length} 位用户 · ${groups} 个${dc ? "频道" : "群组"}`, `${(b.allowFrom || []).length} users · ${groups} ${dc ? "channels" : "groups"}`)}</dd>
@@ -1512,7 +1625,7 @@ export function dashboardClient() {
       if (e === "codex") sumParts.push(L("沙箱 ", "sandbox ") + (c.sandbox === "danger-full-access" || !c.sandbox ? `<span class="pill warn nodot" style="height:18px;font-size:11px">${L("完全访问", "full access")}</span>` : esc(c.sandbox)), L("审批 ", "approval ") + esc(c.approvalPolicy || "never"));
       if ((c.extraArgs || []).length) sumParts.push(L(`${c.extraArgs.length} 个额外参数`, `${c.extraArgs.length} extra args`));
       const mod = changes().some((x) => x.path[0] === "engines" && x.path[1] === e);
-      const head = `<div class="acc-r${open === e ? " open" : ""}" data-act="engOpen" data-v="${e}"><span class="eng ${e}">${ENG_FULL[e]}</span><span class="sum">${sumParts.join(" · ")}</span>${mod ? `<span class="pill brand nodot">${L("已修改", "Modified")}</span>` : ""}<span class="chev"${mod ? "" : ' style="margin-left:auto"'}>${ic(open === e ? "down" : "right")}</span></div>`;
+      const head = `<div class="acc-r${open === e ? " open" : ""}" tabindex="0" data-act="engOpen" data-v="${e}"><span class="eng ${e}">${ENG_FULL[e]}</span><span class="sum">${sumParts.join(" · ")}</span>${mod ? `<span class="pill brand nodot">${L("已修改", "Modified")}</span>` : ""}<span class="chev"${mod ? "" : ' style="margin-left:auto"'}>${ic(open === e ? "down" : "right")}</span></div>`;
       if (open !== e) return head;
       return head + `<div class="acc-x">
         <div class="g3">
@@ -1547,12 +1660,15 @@ export function dashboardClient() {
     const sync4 = (x) => `<div class="sync4">${["claude", "codex", "agy", "grok"].map((e) => `<span class="${x.synced && x.synced[e] ? "" : "no"}">${ENG[e]}</span>`).join("")}</div>`;
     const left = `<section class="sk-l">
       <div style="padding:2px 8px 12px;display:flex;align-items:center;gap:8px"><b style="font-size:15px">${L("技能", "Skills")}</b><span class="chip mono" style="font-size:10.5px" title="${esc(S.hubDir)}">${esc(String(S.hubDir).replace(/^\/(Users|home)\/[^/]+/, "~"))}</span></div>
-      ${skills.map((x) => `<a class="sk-i${x.name === name ? " on" : ""}" href="#/skills/${enc(x.name)}"><b>${esc(x.name)}${ui.skillText[x.name] !== undefined ? `<span class="dot" style="background:var(--brand)"></span>` : ""}</b><p>${esc(x.description || L("（没有描述）", "(no description)"))}</p>${sync4(x)}</a>`).join("") || `<div class="empty">${S.loaded.skills ? L("还没有技能", "No skills yet") : L("加载中…", "Loading…")}</div>`}
+      ${skills.map((x) => `<a class="sk-i${x.name === name ? " on" : ""}" href="#/skills/${enc(x.name)}"><b>${esc(x.name)}${x.name === name ? `<span class="dot" style="background:var(--brand)" data-edited="1"${ui.skillText[x.name] !== undefined ? "" : " hidden"}></span>` : ui.skillText[x.name] !== undefined ? `<span class="dot" style="background:var(--brand)"></span>` : ""}</b><p>${esc(x.description || L("（没有描述）", "(no description)"))}</p>${sync4(x)}</a>`).join("") || `<div class="empty">${S.loaded.skills ? L("还没有技能", "No skills yet") : L("加载中…", "Loading…")}</div>`}
     </section>`;
     let right;
     if (!s) right = `<section class="sk-r"><div class="empty" style="margin:auto"><b>${L("技能是给四个 CLI 共用的说明书", "Skills are instructions shared by all four CLIs")}</b>${L("每个技能是一个带 SKILL.md 的文件夹，会自动同步到 Claude、Codex、AGY 和 Grok。", "Each skill is a folder with a SKILL.md, synced to Claude, Codex, AGY and Grok.")}<br><button class="btn primary" data-act="newSkill">${ic("plus")}${L("新建技能", "New skill")}</button></div></section>`;
     else {
-      const dc = ensure(ui.skill, s.name, "1", () => api(`/api/skills/detail?name=${enc(s.name)}`));
+      // SKILL.md can change on disk behind this tab, so it is read again when the page is opened, on Refresh and
+      // after a save. Not while it has unsaved edits here: those were made against the text already loaded.
+      const had = ui.skill[s.name];
+      const dc = ensure(ui.skill, s.name, had && ui.skillText[s.name] !== undefined ? had.stamp : ui.skillGen, () => api(`/api/skills/detail?name=${enc(s.name)}`));
       const d = dc.data;
       const text = ui.skillText[s.name] !== undefined ? ui.skillText[s.name] : d ? d.skillMd || "" : "";
       const dirty = ui.skillText[s.name] !== undefined && d && ui.skillText[s.name] !== d.skillMd;
@@ -1560,10 +1676,10 @@ export function dashboardClient() {
       const files = (d && d.files) || [];
       right = `<section class="sk-r">
         <div class="sk-h">
-          <div class="t"><h2>${esc(s.name)}</h2>${allSynced ? `<span class="pill ok">${L("已同步到 4 个 CLI", "Synced to all 4 CLIs")}</span>` : `<span class="pill warn">${L("部分 CLI 未同步", "Not synced everywhere")}</span>`}${dirty ? `<span class="pill brand nodot">${L("未保存", "Unsaved")}</span>` : ""}<div class="r"><button class="btn sm ghost danger" data-act="delSkill" data-name="${esc(s.name)}">${ic("trash")}${L("删除", "Delete")}</button>${dirty ? `<button class="btn sm ghost" data-act="revertSkill" data-name="${esc(s.name)}">${L("还原", "Revert")}</button>` : ""}<button class="btn sm primary" data-act="saveSkill" data-name="${esc(s.name)}"${dirty ? "" : " disabled"}>${L("保存并同步", "Save & sync")}</button></div></div>
+          <div class="t"><h2>${esc(s.name)}</h2>${allSynced ? `<span class="pill ok">${L("已同步到 4 个 CLI", "Synced to all 4 CLIs")}</span>` : `<span class="pill warn">${L("部分 CLI 未同步", "Not synced everywhere")}</span>`}<span class="pill brand nodot" data-edited="1"${dirty ? "" : " hidden"}>${L("未保存", "Unsaved")}</span><div class="r"><button class="btn sm ghost danger" data-act="delSkill" data-name="${esc(s.name)}">${ic("trash")}${L("删除", "Delete")}</button><button class="btn sm ghost" data-act="revertSkill" data-name="${esc(s.name)}" data-edited="1"${dirty ? "" : " hidden"}>${L("还原", "Revert")}</button><button class="btn sm primary" data-act="saveSkill" data-name="${esc(s.name)}" data-needs-edit${dirty ? "" : " disabled"}>${L("保存并同步", "Save & sync")}</button></div></div>
           <div class="sk-meta">${sync4(s)}${files.map((f) => `<span class="chip mono" title="${esc(f.relPath)}">${ic(f.isDir ? "folder" : "file")}${esc(f.relPath)}${f.isDir ? "" : ` <span class="muted">${bytes(f.size)}</span>`}</span>`).join("")}${s.dir ? `<span class="muted mono" style="font-size:11px">${esc(String(s.dir).replace(/^\/(Users|home)\/[^/]+/, "~"))}</span>${copyBtn(s.dir, L("复制路径", "Copy path"))}` : ""}</div>
         </div>
-        <div class="sk-ed">${dc.err && !d ? `<div class="errbox">${ic("alert")}<div>${esc(dc.err)}</div></div>` : !d ? `<div class="empty"><span class="spin"></span></div>` : `<div class="lbl">SKILL.md <span class="muted">${L("开头 --- 之间的 name 和 description 决定引擎什么时候调用它", "The name and description between the --- lines decide when engines use it")}</span></div><textarea class="app-input" id="skillEd" data-skill="${esc(s.name)}" spellcheck="false">${esc(text)}</textarea>`}</div>
+        <div class="sk-ed">${dc.err && !d ? `<div class="errbox">${ic("alert")}<div>${esc(dc.err)}</div></div>` : !d ? `<div class="empty"><span class="spin"></span></div>` : `<div class="lbl">SKILL.md <span class="muted">${L("开头 --- 之间的 name 和 description 决定引擎什么时候调用它", "The name and description between the --- lines decide when engines use it")}</span></div><textarea class="app-input" id="skillEd" data-skill="${esc(s.name)}" data-keep="skill-${esc(s.name)}" spellcheck="false">${esc(text)}</textarea>`}</div>
       </section>`;
     }
     return {
@@ -1583,7 +1699,7 @@ export function dashboardClient() {
       return `<div class="pr">
         <div><div class="pr-who"><div class="av" style="--h:${hue(r.senderName || r.senderId)};width:34px;height:34px">${initial(r.senderName || r.senderId)}</div><div style="min-width:0"><b>${esc(r.senderName || r.senderId)}</b><span>${L("用户 ID ", "User ID ")}<span class="mono">${esc(r.senderId)}</span></span></div></div>
           <div class="pr-code">${esc(code.length === 6 ? code.slice(0, 3) + " " + code.slice(3) : code)}</div>
-          <div class="pr-meta">${chn(r.channelType)}${group ? L("群组 ", "Group ") + `<span class="mono">${esc(r.chatId)}</span>` : L("私聊", "Direct message")} · ${esc(p.botName)} · <span data-ago="${esc(r.createdAt)}">${esc(ago(r.createdAt))}</span></div></div>
+          <div class="pr-meta">${chn(r.channelType)}${group ? L("群组 ", "Group ") + `<span class="mono">${esc(r.chatId)}</span>` : L("私聊", "Direct message")} · ${esc(p.botName)} · <span data-ago="${esc(r.createdAt)}"></span></div></div>
         <div><button class="btn primary" data-act="approve" data-code="${esc(r.code)}">${ic("check")}${L("批准", "Approve")}</button></div>
         <div class="exp"><span data-expire="${esc(r.expiresAt)}" data-total="${total}"></span><div class="bar"><i style="width:100%"></i></div></div>
       </div>`;
@@ -1592,7 +1708,7 @@ export function dashboardClient() {
     const inherit = (draft && draft.auth && draft.auth.defaultPolicy) || "pairing";
     const rows = bots.map((b, i) => {
       const groups = Object.values(b.groups || {}).filter((v) => v === true || (v && v.enabled !== false)).length;
-      return `<div class="tr" data-go="bots|${i}"><div class="c2"><b style="display:flex;align-items:center;gap:8px">${chn(b.channel)}${esc(b.name)}</b></div><span>${policyPill(b.dmPolicy || inherit, !b.dmPolicy)}</span><span>${policyPill(b.groupPolicy || inherit, !b.groupPolicy)}</span><span>${(b.allowFrom || []).length}</span><span>${groups}</span><span><a class="btn xs ghost" href="#/bots/${i}">${L("编辑", "Edit")}</a></span></div>`;
+      return `<div class="tr" tabindex="0" data-go="bots|${i}"><div class="c2"><b style="display:flex;align-items:center;gap:8px">${chn(b.channel)}${esc(b.name)}</b></div><span>${policyPill(b.dmPolicy || inherit, !b.dmPolicy)}</span><span>${policyPill(b.groupPolicy || inherit, !b.groupPolicy)}</span><span>${(b.allowFrom || []).length}</span><span>${groups}</span><span><a class="btn xs ghost" href="#/bots/${i}">${L("编辑", "Edit")}</a></span></div>`;
     });
     return {
       html: `<div class="page narrow">
@@ -1613,8 +1729,8 @@ export function dashboardClient() {
     const info = g
       ? `<dl class="kv" style="grid-template-columns:100px minmax(0,1fr)">
           <dt>PID</dt><dd class="mono">${esc(g.pid)}</dd>
-          <dt>${L("已运行", "Uptime")}</dt><dd data-uptime-long>${esc(uptimeText(true))}</dd>
-          <dt>${L("内存", "Memory")}</dt><dd>RSS ${bytes(g.memory && g.memory.rss)} · heap ${bytes(g.memory && g.memory.heapUsed)} / ${bytes(g.memory && g.memory.heapTotal)}</dd>
+          <dt>${L("已运行", "Uptime")}</dt><dd data-uptime-long></dd>
+          <dt>${L("内存", "Memory")}</dt><dd data-mem-long></dd>
           <dt>Node</dt><dd class="mono">${esc(g.nodeVersion)}</dd>
           <dt>${L("配置文件", "Config file")}</dt><dd><span class="mono">${esc(g.configPath)}</span>${copyBtn(g.configPath)}</dd>
         </dl>`
@@ -1655,13 +1771,15 @@ export function dashboardClient() {
   function pageYaml() {
     const text = ui.yamlText !== null ? ui.yamlText : S.yaml;
     const edited = ui.yamlText !== null && ui.yamlText !== S.yaml;
+    const stale = edited && ui.yamlVer !== S.cfgVersion;
     const n = changes().length;
     return {
-      actions: `${edited ? `<button class="btn sm ghost" data-act="revertYaml">${L("还原", "Revert")}</button>` : ""}<button class="btn sm primary" data-act="applyYaml"${edited ? "" : " disabled"}>${L("应用并热重载", "Apply & hot reload")}</button>`,
+      actions: `<button class="btn sm ghost" data-act="revertYaml" data-edited="1"${edited ? "" : " hidden"}>${L("还原", "Revert")}</button><button class="btn sm primary" data-act="applyYaml" data-needs-edit${edited ? "" : " disabled"}>${L("应用并热重载", "Apply & hot reload")}</button>`,
       html: `<div class="page fill">
-        <div class="ph"><div><h1>config.yaml</h1><p>${L("直接编辑配置文件。应用前会做校验，出错不会写入。注意：从表单保存会按表单内容重写这个文件，注释不会保留。", "Edit the config file directly. It is validated before it's written. Saving from the forms rewrites this file, so comments are not kept.")}</p></div></div>
+        <div class="ph"><div><h1>config.yaml</h1><p>${L("直接编辑配置文件。应用前会做校验，出错不会写入。从表单保存只改动变了的那几项，注释和排版会保留；改之前的文件留在旁边的 config.yaml.bak。", "Edit the config file directly. It is validated before it's written. Saving from the forms changes only the settings that changed and keeps your comments; the previous file is kept next to it as config.yaml.bak.")}</p></div></div>
         ${n ? `<div class="note warn">${ic("alert")}<div>${L(`表单里有 ${n} 处未保存的更改。应用 YAML 会以这里的内容为准，那些更改会被丢弃。`, `The forms have ${n} unsaved changes. Applying YAML replaces them.`)}</div></div>` : ""}
-        <div class="yaml"><div class="yaml-bar"><span class="mono">${esc(S.configPath)}</span>${copyBtn(S.configPath)}<span style="margin-left:auto">${edited ? `<span class="pill brand nodot">${L("已修改", "Edited")}</span>` : L("与服务器一致", "In sync with the server")}</span></div><textarea class="app-input" id="yamlEd" data-yaml spellcheck="false">${esc(text)}</textarea></div>
+        ${stale ? `<div class="note warn">${ic("alert")}<div>${L("你开始编辑之后，config.yaml 在别处被改过（另一个页面、命令行，或者批准了配对）。下面仍是你的文字，没有被覆盖；应用它会抹掉那些改动。可以点「还原」载入最新内容再改。", "config.yaml was changed somewhere else after you started editing (another tab, the CLI, or an approved pairing). Your text below was left as it is; applying it would undo that change. Use Revert to load the current file and edit again.")}</div></div>` : ""}
+        <div class="yaml"><div class="yaml-bar"><span class="mono">${esc(S.configPath)}</span>${copyBtn(S.configPath)}<span style="margin-left:auto"><span class="pill brand nodot" data-edited="1"${edited ? "" : " hidden"}>${L("已修改", "Edited")}</span><span data-edited="0"${edited ? " hidden" : ""}>${L("与服务器一致", "In sync with the server")}</span></span></div><textarea class="app-input" id="yamlEd" data-yaml data-keep="yaml" spellcheck="false">${esc(text)}</textarea></div>
       </div>`,
     };
   }
@@ -1672,27 +1790,45 @@ export function dashboardClient() {
     if (!el) return;
     const ch = changes();
     if (!ch.length) {
-      el.innerHTML = "";
+      setHtml(el, "");
       ui.diffOpen = false;
       return;
     }
     const first = ch[0];
-    el.innerHTML = `${ui.diffOpen ? `<div class="diffpop"><h4>${L("未保存的更改", "Unsaved changes")}<span>${L("与上次加载的配置比较", "Compared with the last loaded config")}</span></h4><div class="dl">${ch
+    setHtml(el, `${ui.diffOpen ? `<div class="diffpop"><h4>${L("未保存的更改", "Unsaved changes")}<span>${L("与上次加载的配置比较", "Compared with the last loaded config")}</span></h4><div class="dl">${ch
       .map((c) => `<div class="df"><span class="k">${esc(pathLabel(c.path))}</span><span>${c.from !== undefined ? `<del>${esc(fmtVal(c.from, c.path))}</del>` : ""}${c.from !== undefined && c.to !== undefined ? " → " : ""}${c.to !== undefined ? `<ins>${esc(fmtVal(c.to, c.path))}</ins>` : c.whole ? "" : `<ins>${L("（清空）", "(cleared)")}</ins>`}${/Ms$/.test(String(c.path[c.path.length - 1])) && typeof c.to === "number" ? ` <span class="muted">(${esc(dur(c.to))})</span>` : ""}</span></div>`)
       .join("")}</div></div>` : ""}
-      <div class="dirty"><span class="dot"></span><span>${L(`${ch.length} 处未保存的更改`, `${ch.length} unsaved change${ch.length > 1 ? "s" : ""}`)}</span><span class="muted">${esc(pathLabel(first.path))}</span><button class="btn sm ghost" data-act="diff">${ui.diffOpen ? L("收起差异", "Hide diff") : L("查看差异", "View diff")}</button><button class="btn sm ghost" data-act="discard">${L("放弃", "Discard")}</button><button class="btn sm brand" data-act="save">${L("保存并热重载", "Save & hot reload")} <span class="kbd">⌘S</span></button></div>`;
+      <div class="dirty"><span class="dot"></span><span>${L(`${ch.length} 处未保存的更改`, `${ch.length} unsaved change${ch.length > 1 ? "s" : ""}`)}</span><span class="muted">${esc(pathLabel(first.path))}</span><button class="btn sm ghost" data-act="diff">${ui.diffOpen ? L("收起差异", "Hide diff") : L("查看差异", "View diff")}</button><button class="btn sm ghost" data-act="discard">${L("放弃", "Discard")}</button><button class="btn sm brand" data-act="save">${L("保存并热重载", "Save & hot reload")} <span class="kbd">⌘S</span></button></div>`);
   }
-  async function saveConfig() {
-    if (!isDirty()) return;
+  const yamlEdited = () => ui.yamlText !== null && ui.yamlText !== S.yaml;
+  let saving = false;
+  async function saveConfig(force) {
+    if (!isDirty() || saving) return;
+    // The other direction has a warning on the YAML page; this one had none, and the text was dropped silently
+    if (yamlEdited()) {
+      const r = await confirmDialog({
+        title: L("丢弃未应用的 YAML 编辑？", "Drop the unapplied YAML edits?"),
+        body: L("config.yaml 页面里有还没应用的文字。从表单保存会按表单内容重写这个文件，那些文字会被丢弃。", "The config.yaml page holds text that was not applied. Saving from the forms rewrites the file from the forms, and that text is dropped."),
+        ok: L("保存表单", "Save the forms"),
+        danger: true,
+      });
+      if (!r || !isDirty() || saving) return;
+    }
+    saving = true;
     const btn = $("#dirty [data-act=save]");
     if (btn) btn.disabled = true;
+    const sent = clone(draft);
+    let refused = null;
     try {
-      const out = clone(draft);
+      const out = clone(sent);
       if (out.engines && out.engines.default) out.defaultEngine = out.engines.default;
-      const d = await api("/api/config", { json: { config: out } });
+      const d = await api("/api/config", { json: { config: out, baseVersion: S.cfgVersion || undefined, force: force || undefined } });
+      cfgSeq++;
+      // Whatever was edited while the request was out stays, on top of what was saved
+      draft = rebaseConfig(sent, draft, d.config);
       S.config = d.config;
       S.yaml = d.yaml || S.yaml;
-      draft = clone(d.config);
+      S.cfgVersion = d.version || "";
       ui.diffOpen = false;
       ui.yamlText = null;
       const ch = d.changes || [];
@@ -1700,9 +1836,56 @@ export function dashboardClient() {
       renderAll();
       load(["status", "config"]);
     } catch (e) {
-      fail(new Error(L("保存失败：", "Save failed: ") + e.message));
-      if (btn) btn.disabled = false;
+      refused = e;
+    } finally {
+      saving = false;
+      // The bar may have been redrawn meanwhile, so look the button up again
+      $$("#dirty [data-act=save]").forEach((x) => (x.disabled = false));
     }
+    if (!refused) return;
+    const how = await configRefusal(refused, force, false);
+    if (how === "force") return saveConfig(true);
+    if (!how) saveFailed(refused, L("保存失败：", "Save failed: "));
+  }
+  // A plain failure. The server also answers this way when it wrote the file and could not apply it ("Saved to
+  // config.yaml, but ..."), so the prefix that says nothing was written is left off then; and because the file
+  // may have changed either way, it is read again, which keeps the next save based on what is there.
+  function saveFailed(e, prefix) {
+    fail(/^Saved to /.test(e.message) ? e : new Error(prefix + e.message));
+    load(["config"]);
+  }
+  // The two refusals of a config save that are not plain errors. Returns "conflict" (the file changed since the
+  // config was loaded: nothing was written, and the user has to look again), "force" (send it again with
+  // force), "cancel", or "" for any other error.
+  async function configRefusal(e, forced, fromYaml) {
+    const d = (e && e.data) || {};
+    if (d.conflict && d.config) {
+      // The answer carries the file as it is now: that is the new base, and the unsaved edits go on top of it.
+      // Not sent again automatically: what the user approved was a change to the old file.
+      adoptConfig(d);
+      const left = isDirty();
+      if (!fromYaml) ui.diffOpen = left;
+      renderAll();
+      toast(
+        fromYaml
+          ? L("config.yaml 在别处被改过，这次没有写入。你的文字还在，请对照最新内容检查后再应用。", "config.yaml was changed somewhere else, so nothing was written. Your text is still here: check it against the current file, then apply again.")
+          : left
+            ? L("配置在别处被改过（另一个页面、命令行，或者批准了配对），这次没有保存。你的更改已经放到最新配置上，请检查差异后再保存一次。", "The config was changed somewhere else (another tab, the CLI, or an approved pairing), so nothing was saved. Your changes now sit on top of the current config: review the diff, then save again.")
+            : L("配置在别处被改过，而且已经包含了你的更改，不需要再保存。", "The config was changed somewhere else and already has your changes; there is nothing left to save."),
+        left || fromYaml ? "error" : "info",
+      );
+      return "conflict";
+    }
+    if (d.code === "no_bots" && !forced) {
+      const r = await confirmDialog({
+        title: L("保存后一个 Bot 都不剩？", "Save with no bots left?"),
+        body: L("这次保存会移除所有 Bot，网关将不再回应任何聊天。确定要这样保存吗？", "This save removes every bot, so the gateway stops answering in every chat. Save it anyway?"),
+        ok: L("仍然保存", "Save anyway"),
+        danger: true,
+      });
+      return r ? "force" : "cancel";
+    }
+    return "";
   }
 
   // ---------------------------------------------------------------- modals
@@ -1745,6 +1928,7 @@ export function dashboardClient() {
     const defMin = Math.round(((S.config && S.config.scheduler && S.config.scheduler.defaultTimeoutMs) || 1800000) / 60000);
     openModal({
       key: "cron",
+      guard: true,
       size: "lg",
       title: j ? L("编辑定时任务", "Edit task") : L("新建定时任务", "New scheduled task"),
       sub: j ? esc(j.id) : "",
@@ -1813,17 +1997,22 @@ export function dashboardClient() {
         (f.loading ? `<div class="empty"><span class="spin"></span></div>` : f.err ? `<div style="padding:14px"><div class="errbox">${ic("alert")}<div>${esc(f.err)}</div></div></div>` : isMd && !fb.raw ? `<div class="md">${renderMarkdown(content)}</div>` : `<pre>${esc(content || L("（空文件）", "(empty file)"))}</pre>`);
     }
     const up = fb.sub ? fb.sub.split("/").slice(0, -1).join("/") : null;
-    const list = (fb.sub ? `<a class="fl" data-act="fbDir" data-sub="${esc(up)}">${ic("folder")}<b>..</b></a>` : "") +
-      (files.map((f) => `<a class="fl${fb.file === f.relPath ? " on" : ""}" data-act="${f.isDir ? "fbDir" : "fbFile"}" data-sub="${esc(f.relPath)}">${ic(f.isDir ? "folder" : "file")}<b>${esc(f.name)}</b><span>${f.isDir ? "" : bytes(f.size)}</span></a>`).join("") || `<div class="empty-s" style="padding:10px">${lists[key].loading ? L("加载中…", "Loading…") : L("空目录", "Empty folder")}</div>`);
-    openModal({
+    const list = (fb.sub ? `<a class="fl" tabindex="0" data-act="fbDir" data-sub="${esc(up)}">${ic("folder")}<b>..</b></a>` : "") +
+      (files.map((f) => `<a class="fl${fb.file === f.relPath ? " on" : ""}" tabindex="0" data-act="${f.isDir ? "fbDir" : "fbFile"}" data-sub="${esc(f.relPath)}">${ic(f.isDir ? "folder" : "file")}<b>${esc(f.name)}</b><span>${f.isDir ? "" : bytes(f.size)}</span></a>`).join("") || `<div class="empty-s" style="padding:10px">${lists[key].loading ? L("加载中…", "Loading…") : L("空目录", "Empty folder")}</div>`);
+    // Picking a file redraws the whole modal; the list should stay where it was scrolled to
+    const was = $('#layer [data-modal="files"] .fpv-l');
+    const top = was && was.dataset.sub === key ? was.scrollTop : 0;
+    const wrap = openModal({
       key: "files",
       size: "xl",
       flush: true,
       title: L("工作区文件", "Workspace files") + (fb.sub ? " / " + esc(fb.sub) : ""),
       sub: esc(fb.path),
       headActions: copyBtn(fb.path, L("复制路径", "Copy path")),
-      body: `<div class="fpv"><div class="fpv-l">${list}</div><div class="fpv-r">${preview}</div></div>`,
+      body: `<div class="fpv"><div class="fpv-l" data-sub="${esc(key)}">${list}</div><div class="fpv-r">${preview}</div></div>`,
     });
+    const now = wrap.querySelector(".fpv-l");
+    if (now) now.scrollTop = top;
   }
   function openOrphans() {
     const list = S.workspaces.filter((w) => !w.isKnownSession);
@@ -1842,6 +2031,7 @@ export function dashboardClient() {
     if (!rt) return;
     const wrap = openModal({
       key: "soul",
+      guard: true,
       size: "lg",
       title: L("人设 · ", "Persona · ") + esc(b.name),
       sub: esc(`~/.pocketagent/agents/${rt.botId}/SOUL.md`),
@@ -1876,6 +2066,7 @@ export function dashboardClient() {
   function openNewSkill() {
     openModal({
       key: "newSkill",
+      guard: true,
       title: L("新建技能", "New skill"),
       body: `${fld(L("名称", "Name"), `<input class="app-input mono" id="sk-name" placeholder="stock-analyzer" autocomplete="off">`, { hint: L("用小写字母和连字符。", "Lowercase letters and dashes.") })}${fld(L("描述", "Description"), `<textarea class="app-input" id="sk-desc" placeholder="${L("这个技能做什么、什么时候该用它？", "What does it do, and when should engines use it?")}"></textarea>`, { hint: L("引擎会根据描述决定什么时候调用。", "Engines decide when to use it from this.") })}`,
       foot: `<button class="btn ghost" data-act="closeModal">${L("取消", "Cancel")}</button><button class="btn primary" data-act="createSkill">${L("创建并同步", "Create & sync")}</button>`,
@@ -1966,7 +2157,12 @@ export function dashboardClient() {
 
   // ---------------------------------------------------------------- actions
   const ACT = {
-    refresh: () => load(["status", "pairings", "sessions", "cron", "jobs", "config", "skills"]),
+    refresh: () => {
+      // Also what failed to load earlier, and the skill text, which is otherwise read once
+      retryFailed();
+      ui.skillGen++;
+      return load(["status", "pairings", "sessions", "cron", "jobs", "config", "skills"]);
+    },
     theme: (el) => {
       theme = el.dataset.v;
       store.set("pa2.theme", theme);
@@ -2042,9 +2238,11 @@ export function dashboardClient() {
     delSession: async (el) => {
       const [botId, chatId] = el.dataset.key.split("|");
       const s = S.sessions.find((x) => x.sessionId === el.dataset.sid && x.botId === botId);
+      // Say which chat: the pane this was clicked in is the only other hint, and it can be a look-alike
+      const where = `<b>${esc(chatText(botId, chatId, s && s.channelType))}</b> · ${esc(botName(botId))} <span class="mono">${esc(chatId)}</span>`;
       const r = await confirmDialog({
         title: L("删除这个会话？", "Delete this session?"),
-        body: L(`会话 #${s ? s.sessionNum : ""} 的 ${s ? s.turnCount : 0} 轮对话记录会被删除，无法恢复。`, `The ${s ? s.turnCount : 0} turns of session #${s ? s.sessionNum : ""} will be deleted for good.`),
+        body: where + "<br>" + L(`会话 #${esc(s ? s.sessionNum : "")} 的 ${esc(s ? s.turnCount : 0)} 轮对话记录会被删除，无法恢复。`, `The ${esc(s ? s.turnCount : 0)} turns of session #${esc(s ? s.sessionNum : "")} will be deleted for good.`),
         check: s && s.workspaceExists ? { label: L(`同时删除工作区目录（${s.workspaceFileCount || 0} 个文件，${bytes(s.workspaceSizeBytes)}）`, `Also delete its workspace folder (${s.workspaceFileCount || 0} files, ${bytes(s.workspaceSizeBytes)})`), on: true } : null,
         ok: L("删除", "Delete"),
         danger: true,
@@ -2347,8 +2545,9 @@ export function dashboardClient() {
     },
     rescan: async () => {
       toast(L("正在重新扫描模型…", "Rescanning models…"));
-      await load(["models"], true);
-      toast(L("模型列表已更新", "Model list updated"), "success");
+      const err = await load(["models"], true);
+      if (err) fail(new Error(L("重新扫描失败：", "Rescan failed: ") + err.message));
+      else toast(L("模型列表已更新", "Model list updated"), "success");
     },
     // skills
     newSkill: () => openNewSkill(),
@@ -2371,9 +2570,18 @@ export function dashboardClient() {
       if (text === undefined) return;
       try {
         await api("/api/skills/update", { json: { name, skillMd: text } });
-        delete ui.skillText[name];
-        delete ui.skill[name];
+        // What was sent is now the saved text. The editor keeps whatever was typed since, as unsaved.
+        const c = ui.skill[name];
+        if (c && c.data) c.data.skillMd = text;
+        if (ui.skillText[name] === text) delete ui.skillText[name];
+        // Read the folder again (file sizes), without emptying the editor meanwhile
+        ui.skillGen++;
         toast(L("已保存并同步到 4 个 CLI", "Saved and synced to all 4 CLIs"), "success");
+        renderSide();
+        // Marked in place, and redrawn only once the editor is left, so Cmd+S keeps the caret and the undo history
+        const ed = $("#skillEd");
+        if (ed && ed.dataset.skill === name) markEdited(ui.skillText[name] !== undefined);
+        renderMain();
         load(["skills"]);
       } catch (e) {
         fail(e);
@@ -2411,22 +2619,47 @@ export function dashboardClient() {
       ui.yamlText = null;
       renderMain(true);
     },
-    applyYaml: async () => {
+    applyYaml: async (el, ev, force) => {
       if (ui.yamlText === null) return;
+      const text = ui.yamlText;
+      // The file changed after this text was started, so applying it is an overwrite and has to be asked for
+      if (ui.yamlVer !== S.cfgVersion) {
+        const r = await confirmDialog({
+          title: L("覆盖别处的改动？", "Overwrite the change made elsewhere?"),
+          body: L("你开始编辑之后，config.yaml 在别处被改过。应用你的文字会抹掉那些改动。", "config.yaml was changed somewhere else after you started editing. Applying your text undoes that change."),
+          ok: L("覆盖并应用", "Overwrite and apply"),
+          danger: true,
+        });
+        if (!r) return;
+        ui.yamlVer = S.cfgVersion;
+      }
       try {
-        const d = await api("/api/config", { json: { yaml: ui.yamlText } });
+        const d = await api("/api/config", { json: { yaml: text, baseVersion: ui.yamlVer || undefined, force: force || undefined } });
+        cfgSeq++;
         S.config = d.config;
-        S.yaml = d.yaml || ui.yamlText;
+        S.yaml = d.yaml || text;
+        S.cfgVersion = d.version || "";
         draft = clone(d.config);
-        ui.yamlText = null;
+        // Text typed while the request was out is kept, as an edit of the file just written
+        if (ui.yamlText === text) ui.yamlText = null;
+        else ui.yamlVer = S.cfgVersion;
         toast(L("已应用并热重载", "Applied and hot-reloaded"), "success", d.changes || []);
         renderAll();
         load(["status"]);
       } catch (e) {
-        fail(new Error(L("YAML 有误，没有写入：", "Invalid YAML, nothing written: ") + e.message));
+        const how = await configRefusal(e, force, true);
+        if (how === "force") return ACT.applyYaml(el, ev, true);
+        if (!how) saveFailed(e, L("YAML 有误，没有写入：", "Invalid YAML, nothing written: "));
       }
     },
   };
+
+  // Shows and hides what depends on an editor holding unsaved text, in place: redrawing the page for it would
+  // replace the textarea, and with it the undo history and the scroll position
+  function markEdited(on) {
+    $$("[data-edited]").forEach((el) => (el.hidden = (el.dataset.edited === "1") !== on));
+    $$("[data-needs-edit]").forEach((el) => (el.disabled = !on));
+  }
 
   function configChanged(rerender) {
     renderDirty();
@@ -2468,10 +2701,12 @@ export function dashboardClient() {
       go.apply(null, g.dataset.go.split("|"));
       return;
     }
-    if (e.target.classList.contains("scrim") && !e.target.dataset.palscrim && pressedOn === e.target) closeModal();
+    if (e.target.classList.contains("scrim") && !e.target.dataset.palscrim && pressedOn === e.target) dismissModal();
   }
   function onInput(e) {
     const t = e.target;
+    const inModal = t.closest && t.closest("#layer .scrim");
+    if (inModal) inModal._edited = true;
     if (composing || e.isComposing) return;
     if (t.id === "pal-in") {
       ui.pal.q = t.value;
@@ -2489,10 +2724,11 @@ export function dashboardClient() {
     }
     if (t.dataset.composer !== undefined) ui.compose[t.dataset.composer] = t.value;
     if (t.dataset.yaml !== undefined) {
-      const was = ui.yamlText !== null && ui.yamlText !== S.yaml;
+      const was = yamlEdited();
+      // The text is an edit of the file as it is now; a save checks that it has not changed since
+      if (!was) ui.yamlVer = S.cfgVersion;
       ui.yamlText = t.value;
-      const now = ui.yamlText !== S.yaml;
-      if (was !== now) renderMain(true);
+      if (was !== yamlEdited()) markEdited(yamlEdited());
     }
     if (t.dataset.skill !== undefined) {
       const name = t.dataset.skill;
@@ -2501,7 +2737,7 @@ export function dashboardClient() {
       if (t.value === orig) delete ui.skillText[name];
       else ui.skillText[name] = t.value;
       if (was !== (ui.skillText[name] !== undefined)) {
-        renderMain(true);
+        markEdited(!was);
         renderSide();
       }
     }
@@ -2509,6 +2745,8 @@ export function dashboardClient() {
   }
   function onChange(e) {
     const t = e.target;
+    const inModal = t.closest && t.closest("#layer .scrim");
+    if (inModal) inModal._edited = true;
     if (t.dataset.path !== undefined && t.matches("select")) {
       bset(t.dataset.path, t.value === "" ? undefined : t.value);
       return configChanged(true);
@@ -2543,6 +2781,8 @@ export function dashboardClient() {
       e.preventDefault();
       return ui.pal ? closePalette() : openPalette();
     }
+    // Escape while an input method is composing cancels the candidate; it is not for us
+    if (e.key === "Escape" && (composing || e.isComposing || e.keyCode === 229)) return;
     if (ui.pal) {
       const n = (ui.pal.items || []).length;
       if (e.key === "Escape") return closePalette();
@@ -2564,6 +2804,13 @@ export function dashboardClient() {
     }
     if (mod && e.key.toLowerCase() === "s") {
       e.preventDefault();
+      if (modalOpen()) {
+        // The modal in front is what is being edited: save that, not the config draft behind it.
+        // Not a red button: Cmd+S should never confirm a deletion.
+        const btn = $("#layer").lastElementChild.querySelector(".mo-f .btn.primary:not(.danger)");
+        if (btn && !btn.disabled && !e.repeat) btn.click();
+        return;
+      }
       if (ui.route.page === "skills" && ui.skillText[ui.route.args[0] || (S.skills[0] && S.skills[0].name)] !== undefined) return ACT.saveSkill({ dataset: { name: ui.route.args[0] || S.skills[0].name } });
       if (ui.route.page === "yaml" && ui.yamlText !== null) return ACT.applyYaml();
       if (isDirty()) return saveConfig();
@@ -2571,7 +2818,7 @@ export function dashboardClient() {
     }
     if (e.key === "Escape") {
       if ($$(".menu:not([hidden])").length) return closeMenus();
-      if (modalOpen()) return closeModal();
+      if (modalOpen()) return dismissModal();
       if (ui.diffOpen) {
         ui.diffOpen = false;
         return renderDirty();
@@ -2580,6 +2827,11 @@ export function dashboardClient() {
       return;
     }
     const t = e.target;
+    // Rows that are not links or buttons act on Enter and Space as one would
+    if ((e.key === "Enter" || e.key === " ") && !mod && t.matches && t.matches("[tabindex][data-act],[tabindex][data-go]")) {
+      e.preventDefault();
+      return t.click();
+    }
     if (t.dataset && t.dataset.tag !== undefined) {
       if (e.key === "Enter" || e.key === ",") {
         e.preventDefault();
@@ -2635,7 +2887,7 @@ export function dashboardClient() {
       onInput(e);
     });
     document.addEventListener("focusout", () => setTimeout(() => pendingRender && canAutoRender() && renderMain(), 0));
-    document.addEventListener("visibilitychange", () => !document.hidden && load(["status", "pairings", "jobs", "sessions", "cron"]));
+    document.addEventListener("visibilitychange", () => !document.hidden && load(["status", "pairings", "jobs", "sessions", "cron", "config"]));
     window.addEventListener("hashchange", route);
     window.addEventListener("beforeunload", (e) => {
       if (isDirty() || Object.keys(ui.skillText).length || (ui.yamlText !== null && ui.yamlText !== S.yaml)) {

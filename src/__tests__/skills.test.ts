@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
-import { mkdirSync, writeFileSync, rmSync, mkdtempSync, existsSync, lstatSync, symlinkSync } from "node:fs";
+import { mkdirSync, writeFileSync, rmSync, mkdtempSync, existsSync, lstatSync, symlinkSync, readlinkSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { SkillRegistry } from "../skills/registry.js";
@@ -95,7 +95,7 @@ description: Query group chats
     expect(synced[0].synced.grok).toBe(true);
   });
 
-  it("ingests external symlinked skills and cleans dangling symlinks", () => {
+  it("links external symlinked skills into the hub and cleans dangling symlinks", () => {
     // 1. External skill outside Hub and CLI dirs
     const externalSkillDir = join(testDir, "external-skill");
     mkdirSync(join(externalSkillDir, "scripts"), { recursive: true });
@@ -120,11 +120,15 @@ description: External skill test
     expect(synced.length).toBe(1);
     expect(synced[0].name).toBe("external-skill");
 
-    // Hub should have the canonical files copied
+    // The hub links to where the user keeps the skill, not to a copy that would go stale
+    expect(lstatSync(join(hubDir, "external-skill")).isSymbolicLink()).toBe(true);
+    expect(realpathSync(join(hubDir, "external-skill"))).toBe(realpathSync(externalSkillDir));
     expect(existsSync(join(hubDir, "external-skill", "SKILL.md"))).toBe(true);
     expect(existsSync(join(hubDir, "external-skill", "scripts", "run.py"))).toBe(true);
 
-    // Symlinks in all 4 CLIs should point to Hub
+    // The user's own link stays; the other CLIs link to the hub
+    expect(readlinkSync(join(claudeDir, "external-skill"))).toBe(externalSkillDir);
+    expect(readlinkSync(join(agyDir, "external-skill"))).toBe(join(hubDir, "external-skill"));
     expect(lstatSync(join(claudeDir, "external-skill")).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(agyDir, "external-skill")).isSymbolicLink()).toBe(true);
     expect(lstatSync(join(codexDir, "external-skill")).isSymbolicLink()).toBe(true);

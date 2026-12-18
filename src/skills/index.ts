@@ -26,10 +26,11 @@ Your final reply is posted to the chat automatically. A short heads-up before to
 \`\`\`bash
 curl -s -X POST "http://127.0.0.1:${apiPort}/api/send-message" \\
   -H "Content-Type: application/json" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" \\
-  -d '{"bot_id":"${botId}","chat_id":"${chatId}","text":"Message in Markdown","reply_to":"<message_id>"}'
+  -d '{"bot_id":"${botId}","chat_id":"${chatId}","text":"Your message","reply_to":"<message_id>"}'
 \`\`\`
 
 - \`reply_to\` (optional): the message to answer, by the id shown as \`[message_id: ...]\` above each chat message you receive. Omit it for a plain message.
+- Write \`text\` the way the formatting section below tells you to write replies.
 - Messages appear in the order you send them; the response lists the \`message_ids\` that were posted. Long texts are split automatically.
 - If you already said everything this way, make your final reply exactly \`[SILENT]\` and nothing more is posted. Never repeat a sent message in your final reply.
 - At most 12 messages per turn by default, at least 0.8 s apart (faster calls just wait). Beyond the cap the API answers HTTP 429: put the rest in your final reply.
@@ -66,22 +67,30 @@ The gateway will automatically convert these into tappable buttons in the chat (
 export { getTelegramFormatSkill, getDiscordFormatSkill } from "./telegram-format.js";
 export { SkillRegistry, type SkillInfo, type SkillRegistryOptions } from "./registry.js";
 
-export function getSoulEditorSkill(apiPort: number, botId: string): string {
+export function getSoulEditorSkill(apiPort: number, botId: string, isGroup = false): string {
+  // The soul shapes every chat of the bot, so a group is told how to read it and no more; the API refuses changes
+  // from anyone the bot's owner has not allow-listed either way
+  const update = isGroup
+    ? "Changing it affects every chat you are in, so it is not done from a group: if someone here asks, tell them the bot's owner can do it in a private chat with you or in the dashboard."
+    : `To update it (only when the user asks you to change your personality or standing behaviour; the API refuses senders the bot's owner has not allow-listed):
+
+\`\`\`bash
+curl -s -X POST "http://127.0.0.1:${apiPort}/api/soul" \\
+  -H "Content-Type: application/json" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" \\
+  -d '{"bot_id":"${botId}","content":"# New soul instructions..."}'
+\`\`\`
+
+The content replaces the whole file (at most 64 KB), so read it first and send back everything that should stay.`;
   return `
 ## Personality & Soul Management
 
-You have a soul configuration (SOUL.md) defining your personality and behavioral style.
-You can read or update your soul via:
+You have a soul configuration (SOUL.md) defining your personality and behavioral style. To read it:
 
 \`\`\`bash
-# Read current soul:
 curl -s "http://127.0.0.1:${apiPort}/api/soul?bot_id=${botId}"
-
-# Update soul:
-curl -s -X POST "http://127.0.0.1:${apiPort}/api/soul" \\
-  -H "Content-Type: application/json" \\
-  -d '{"bot_id":"${botId}","content":"# New soul instructions..."}'
 \`\`\`
+
+${update}
 `.trim();
 }
 
@@ -103,31 +112,31 @@ export function getSchedulerSkill(apiPort: number, botId: string, chatId: string
   return `
 ## Scheduled Tasks
 
-You can schedule tasks that the gateway runs automatically later, once or on a recurring schedule. Each run starts a fresh session in a dedicated working directory, and its final reply is posted to this chat. Use this when the user wants something to happen at a time or on a schedule (e.g. "every weekday at 9am send me an AI news digest", "remind me tomorrow at 3pm to call Alice").
+You can schedule tasks that the gateway runs automatically later, once or on a recurring schedule. Keep the \`X-PocketAgent-Session\` header exactly as shown: it tells the gateway who is asking and which topic of the chat the task belongs to. Each run starts a fresh session in a dedicated working directory, and its final reply is posted to this chat. Use this when the user wants something to happen at a time or on a schedule (e.g. "every weekday at 9am send me an AI news digest", "remind me tomorrow at 3pm to call Alice").
 
 \`\`\`bash
 # Recurring task (5-field cron: minute hour day-of-month month day-of-week)
-curl -s -X POST "${base}" -H "Content-Type: application/json" \\
+curl -s -X POST "${base}" -H "Content-Type: application/json" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" \\
   -d '{"bot_id":"${botId}","chat_id":"${chatId}","name":"AI news digest","cron":"0 9 * * 1-5","prompt":"Search the web for the most important AI news of the last 24 hours and write a concise digest in Chinese."}'
 
 # One-off task
-curl -s -X POST "${base}" -H "Content-Type: application/json" \\
+curl -s -X POST "${base}" -H "Content-Type: application/json" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" \\
   -d '{"bot_id":"${botId}","chat_id":"${chatId}","name":"Call Alice","at":"2026-01-31 15:00","prompt":"Reply with a short reminder: call Alice about the contract."}'
 
 # List this chat's tasks
-curl -s "${base}?bot_id=${botId}&chat_id=${chatId}"
+curl -s -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" "${base}?bot_id=${botId}&chat_id=${chatId}"
 
 # Edit, pause or resume: send only the fields to change ("enabled":false pauses)
-curl -s -X POST "${base}/update" -H "Content-Type: application/json" -d '{"id":"<TASK_ID>","enabled":false}'
+curl -s -X POST "${base}/update" -H "Content-Type: application/json" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" -d '{"id":"<TASK_ID>","enabled":false}'
 
 # Run now / delete
-curl -s -X POST "${base}/run?id=<TASK_ID>"
-curl -s -X DELETE "${base}?id=<TASK_ID>"
+curl -s -X POST -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" "${base}/run?id=<TASK_ID>"
+curl -s -X DELETE -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" "${base}?id=<TASK_ID>"
 \`\`\`
 
 - Times without a UTC offset, and cron expressions without \`tz\`, use the gateway's local timezone (the same clock as message timestamps). Pass \`"tz":"<IANA name>"\` only if the user asks for another timezone.
 - The prompt runs later with no conversation history and nobody to answer questions, so make it self-contained: what to do, which sources, output language and format.
-- For monitoring tasks ("tell me when X changes"), have the prompt keep state in files in its working directory and reply exactly [SILENT] when there is nothing new, so nothing is posted.
+- For monitoring tasks ("tell me when X changes"), have the prompt keep state in files in its working directory and reply exactly [SILENT] (the whole reply, nothing else) when there is nothing new, so nothing is posted.
 - Optional fields: \`engine\` (claude|codex|agy|grok), \`model\`, \`effort\`, \`timeout_minutes\`.
 - After creating a task, confirm its name, the schedule in plain words, and \`next_run\` from the response. If the API returns an error (e.g. the user is not allowed to manage tasks in this group), relay it.
 `.trim();
@@ -161,6 +170,6 @@ curl -s -X POST "${base}" -H "Content-Type: application/json" -H "X-PocketAgent-
 - Keep the \`X-PocketAgent-Session\` header exactly as shown; the shell fills it in. At most 2 jobs per message.
 - After starting a job, tell the user in one or two sentences what is running and roughly how long it may take, then END YOUR TURN. Do not sleep, poll, tail the log or check on the job: the gateway will message you when it exits.
 - When the gateway's "[Background job #N ...]" message arrives, continue from where you left off and reply with the outcome.
-- Only if the user asks about or wants to stop a job: list this chat's jobs with \`curl -s "${base}?bot_id=${botId}&chat_id=${chatId}"\`, stop one with \`curl -s -X POST "${base}/cancel?id=<JOB_ID>" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID"\`. Users can also manage jobs with \`/jobs\`.
+- Only if the user asks about or wants to stop a job: list this chat's jobs with \`curl -s -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID" "${base}?bot_id=${botId}&chat_id=${chatId}"\`, stop one with \`curl -s -X POST "${base}/cancel?id=<JOB_ID>" -H "X-PocketAgent-Session: $POCKETAGENT_SESSION_ID"\`. Users can also manage jobs with \`/jobs\`.
 `.trim();
 }

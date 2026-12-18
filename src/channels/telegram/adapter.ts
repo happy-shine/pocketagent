@@ -1,16 +1,20 @@
 import { Bot, type Context, GrammyError, InputFile } from "grammy";
 import type { Logger } from "pino";
-import type { ChannelAdapter, DraftContent, OutboundMessage, MessageHandler, CommandHandler, InlineButton } from "../types.js";
+import type { ChannelAdapter, DraftContent, InboundMessage, OutboundMessage, MessageHandler, CommandHandler, InlineButton } from "../types.js";
 import type { MessageStore } from "../../sessions/message-store.js";
 import { createBot } from "./bot.js";
 import { choiceKeyboard, registerHandlers } from "./handlers.js";
-import { splitHtml, splitMessage, stripHtml } from "./formatter.js";
+import { keepEnd, splitHtml, splitMessage, stripHtml } from "./formatter.js";
 import { downloadPath } from "../../util/file-name.js";
-import { retryNetwork } from "../../util/net-error.js";
+import { markPartlySent, retryNetwork } from "../../util/net-error.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 
 const POLLING_RETRY_MS = 15_000;
+// grammY ends polling with one more request, which has no answer while the network is down
+const STOP_TIMEOUT_MS = 5000;
+const MAX_MESSAGE = 4096;
+const MAX_CAPTION = 1024;
 
 function isParseError(err: unknown): boolean {
   return err instanceof Error && err.message.includes("can't parse entities");
@@ -27,6 +31,18 @@ function isRefused(err: unknown): boolean {
   return err instanceof GrammyError && err.error_code === 400;
 }
 
+type ParseMode = "MarkdownV2" | "HTML";
+
+/**
+ * A status message is one message, or the parts after the first would stay in the chat when it is edited or deleted.
+ * Of a text too long for that the end is shown, where the news is; as plain text, since a cut may fall inside a tag.
+ */
+function statusText(text: string, parseMode?: ParseMode, plainFallback?: string): { text: string; parseMode?: ParseMode; plainFallback?: string } {
+  const plain = plainFallback && keepEnd(plainFallback);
+  if (text.length <= MAX_MESSAGE) return { text, parseMode, plainFallback: plain };
+  return { text: plain ?? keepEnd(parseMode === "HTML" ? stripHtml(text) : text) };
+}
+
 export class TelegramAdapter implements ChannelAdapter {
   readonly type = "telegram";
   private bot: Bot;
@@ -37,11 +53,12 @@ export class TelegramAdapter implements ChannelAdapter {
   private callbackHandlers = new Map<string, (ctx: Context) => Promise<void>>();
   private stopped = false;
   private messageStore?: MessageStore;
-  // Progress cards sent and not yet turned into a reply, with the message each replies to
-  private transientIds = new Map<string, string | undefined>();
+  // Progress cards in the chat, which are not part of its history
+  private transientIds = new Set<string>();
   private botName: string;
   private outboundCallback?: (chatId: string, text: string, messageId: string) => void;
   private triggerWordsResolver?: (chatId: string) => string[];
+  private buttonAccess?: (msg: InboundMessage) => boolean;
   username?: string;
   // Forum topic of the message being handled, which everything sent to the chat meanwhile goes to. Without it Telegram
   // posts to the group's General topic.
@@ -100,6 +117,11 @@ export class TelegramAdapter implements ChannelAdapter {
     this.triggerWordsResolver = resolver;
   }
 
+  /** Whose presses of a reply's buttons count; everyone's unless set. To be called before start(). */
+  setButtonAccess(allowed: (msg: InboundMessage) => boolean): void {
+    this.buttonAccess = allowed;
+  }
+
   setMessageStore(store: MessageStore, botName?: string): void {
     this.messageStore = store;
     if (botName) this.botName = botName;
@@ -122,18 +144,6 @@ export class TelegramAdapter implements ChannelAdapter {
       replyToText: replied?.text,
       threadId: replied?.threadId ?? (topic?.chatId === chatId ? topic.threadId : undefined),
     });
-  }
-
-  /** An edit as the chat history sees it: a progress card edited into a reply is a new message there. */
-  private recordEdit(chatId: string, messageId: string, text: string): void {
-    if (!this.messageStore || !chatId.startsWith("-")) return;
-    if (this.transientIds.has(messageId)) {
-      const replyToId = this.transientIds.get(messageId);
-      this.transientIds.delete(messageId);
-      this.recordOutbound(chatId, messageId, text, replyToId);
-    } else {
-      this.messageStore.edit(chatId, messageId, text);
-    }
   }
 
   onMessage(handler: MessageHandler): void {
@@ -210,6 +220,7 @@ export class TelegramAdapter implements ChannelAdapter {
       this.log,
       this.callbackHandlers,
       this.triggerWordsResolver,
+      this.buttonAccess,
     );
 
     const commands = [
@@ -290,7 +301,12 @@ export class TelegramAdapter implements ChannelAdapter {
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
-    await this.bot.stop();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.bot.stop().catch((err: unknown) => this.log.warn({ error: err }, "Telegram polling did not end cleanly")),
+      new Promise((resolve) => { timer = setTimeout(resolve, STOP_TIMEOUT_MS); }),
+    ]);
+    clearTimeout(timer);
     this.log.info("Telegram bot stopped");
   }
 
@@ -299,8 +315,11 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   async sendMessages(msg: OutboundMessage): Promise<string[]> {
+    const status = msg.transient ? statusText(msg.text, msg.parseMode, msg.plainFallback) : undefined;
+    const parseMode = status ? status.parseMode : msg.parseMode;
+    const plainFallback = status ? status.plainFallback : msg.plainFallback;
     // Telegram rejects empty messages; file-only sends carry their text as the attachment caption
-    const chunks = msg.text ? this.split(msg.text, msg.parseMode) : [];
+    const chunks = !msg.text ? [] : status ? [status.text] : this.split(msg.text, parseMode);
     const ids: string[] = [];
     const rich = msg.rich ? await this.sendRich(msg) : undefined;
     if (rich) {
@@ -314,10 +333,10 @@ export class TelegramAdapter implements ChannelAdapter {
       let sent;
       try {
         sent = await this.sendChunk(msg.chatId, chunk, {
-          parseMode: msg.parseMode,
+          parseMode,
           replyToMessageId: isFirst ? msg.replyToMessageId : undefined,
           // plainFallback covers the whole text, so it only stands in for a single-chunk message
-          plainFallback: chunks.length === 1 ? msg.plainFallback : undefined,
+          plainFallback: chunks.length === 1 ? plainFallback : undefined,
           keyboard: i === chunks.length - 1 && msg.buttons?.length ? choiceKeyboard(msg.buttons) : undefined,
           // One sound per reply
           silent: msg.silent || msg.transient || !isFirst,
@@ -326,12 +345,13 @@ export class TelegramAdapter implements ChannelAdapter {
         });
       } catch (err) {
         this.log.error({ error: err, chunk }, "Failed to send message chunk");
-        throw err;
+        // What is left is in Telegram's format, not the one the caller wrote, so only what arrived is passed on
+        throw err instanceof Error ? markPartlySent(err, ids) : err;
       }
       const id = String(sent.message_id);
       ids.push(id);
       if (msg.transient) {
-        this.transientIds.set(id, msg.replyToMessageId);
+        this.transientIds.add(id);
         // Cards a turn never finished (the gateway stopped mid-turn) are not remembered forever
         if (this.transientIds.size > 200) this.transientIds.delete(this.transientIds.keys().next().value!);
       } else {
@@ -340,20 +360,42 @@ export class TelegramAdapter implements ChannelAdapter {
       this.outboundCallback?.(msg.chatId, chunk, id);
     }
 
-    if (msg.attachments && msg.attachments.length > 0) {
-      for (const att of msg.attachments) {
-        if (existsSync(att.path)) {
-          if (att.type === "photo") {
-            const sent = await this.retry("sending a photo", () => this.bot.api.sendPhoto(msg.chatId, new InputFile(att.path), { caption: att.caption }));
-            ids.push(String(sent.message_id));
-          } else {
-            const sent = await this.retry("sending a file", () => this.bot.api.sendDocument(msg.chatId, new InputFile(att.path), { caption: att.caption }));
-            ids.push(String(sent.message_id));
-          }
-        }
-      }
+    for (const att of msg.attachments ?? []) {
+      ids.push(...await this.sendAttachment(msg.chatId, att.path, att.type, att.caption));
     }
 
+    return ids;
+  }
+
+  /**
+   * Sends a file, and after it as a message a caption too long to go with it, which would have Telegram refuse
+   * the file. Returns the ids of what was sent, the file's first.
+   */
+  private async sendAttachment(chatId: string, path: string, type: "photo" | "file", caption?: string): Promise<string[]> {
+    if (!existsSync(path)) throw new Error(`File not found: ${path}`);
+    const apart = caption !== undefined && caption.length > MAX_CAPTION;
+    const options = { caption: apart ? undefined : caption };
+    const asDocument = () => this.retry("sending a file", () => this.bot.api.sendDocument(chatId, new InputFile(path), options));
+    let sent;
+    if (type === "file") {
+      sent = await asDocument();
+    } else {
+      try {
+        // A GIF sent as a photo arrives as a still
+        sent = /\.gif$/i.test(path)
+          ? await this.retry("sending an animation", () => this.bot.api.sendAnimation(chatId, new InputFile(path), options))
+          : await this.retry("sending a photo", () => this.bot.api.sendPhoto(chatId, new InputFile(path), options));
+      } catch (err) {
+        if (!isRefused(err)) throw err;
+        // Too large for a photo, or too long and narrow: a file has no such limits
+        this.log.warn({ error: err, path }, "Telegram did not take a picture as a photo, sending it as a file");
+        sent = await asDocument();
+      }
+    }
+    const ids = [String(sent.message_id)];
+    if (apart) {
+      for (const chunk of splitMessage(caption)) ids.push(String((await this.sendChunk(chatId, chunk, {})).message_id));
+    }
     return ids;
   }
 
@@ -447,49 +489,33 @@ export class TelegramAdapter implements ChannelAdapter {
     return id;
   }
 
-  /** Rejects if the message could not be edited, so that the caller can send the text as a new one. */
+  /**
+   * Edits a status message (the progress card), which stays one message: replies are sent as new ones, so nothing
+   * else is ever edited. Rejects if the message could not be edited, so that the caller can send a new one.
+   */
   async editMessage(
     chatId: string,
     messageId: string,
     text: string,
-    buttons?: string[],
-    parseMode?: "MarkdownV2" | "HTML",
+    _buttons?: string[],
+    parseMode?: ParseMode,
     plainFallback?: string,
-    opts: { transient?: boolean } = {},
   ): Promise<void> {
-    const chunks = this.split(text, parseMode);
-    const firstChunk = chunks[0];
-    const keyboard = buttons && buttons.length > 0 ? choiceKeyboard(buttons) : undefined;
-    // Below the end of a long text
-    const replyMarkup = keyboard && chunks.length === 1 ? { inline_keyboard: keyboard } : undefined;
-    const edit = async (content: string, mode?: "MarkdownV2" | "HTML") => {
+    const status = statusText(text, parseMode, plainFallback);
+    const edit = async (content: string, mode?: ParseMode) => {
       try {
-        await this.bot.api.editMessageText(chatId, Number(messageId), content, {
-          ...(mode ? { parse_mode: mode } : {}),
-          reply_markup: replyMarkup,
-        });
-        if (!opts.transient) this.recordEdit(chatId, messageId, content);
+        await this.bot.api.editMessageText(chatId, Number(messageId), content, mode ? { parse_mode: mode } : {});
       } catch (err) {
         if (!isNotModified(err)) throw err;
       }
     };
 
     try {
-      await edit(firstChunk, parseMode);
+      await edit(status.text, status.parseMode);
     } catch (err) {
-      if (!parseMode || !isParseError(err)) throw err;
-      this.log.warn({ parseMode }, "parse failed in editMessage, falling back to plain text");
-      const plain = chunks.length === 1 ? plainFallback : undefined;
-      await edit((plain ?? stripHtml(firstChunk)).slice(0, 4096));
-    }
-
-    for (let i = 1; i < chunks.length; i++) {
-      try {
-        const sent = await this.sendChunk(chatId, chunks[i], { parseMode, keyboard: i === chunks.length - 1 ? keyboard : undefined });
-        this.recordOutbound(chatId, String(sent.message_id), chunks[i]);
-      } catch (err) {
-        this.log.error({ error: err, chatId, part: i + 1, parts: chunks.length }, "Failed to send part of a long reply");
-      }
+      if (!status.parseMode || !isParseError(err)) throw err;
+      this.log.warn({ parseMode: status.parseMode }, "parse failed in editMessage, falling back to plain text");
+      await edit(status.plainFallback ?? keepEnd(stripHtml(status.text)));
     }
   }
 
@@ -505,7 +531,8 @@ export class TelegramAdapter implements ChannelAdapter {
 
   async deleteMessage(chatId: string, messageId: string): Promise<void> {
     try {
-      await this.bot.api.deleteMessage(chatId, Number(messageId));
+      // Without another try, a progress card would outlive its turn because the network was away for a moment
+      await this.retry("deleting a message", () => this.bot.api.deleteMessage(chatId, Number(messageId)));
     } catch {
       // Ignore delete errors
       return;
@@ -515,17 +542,13 @@ export class TelegramAdapter implements ChannelAdapter {
   }
 
   async sendPhoto(chatId: string, filePath: string, caption?: string): Promise<string> {
-    if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
-    const sent = await this.retry("sending a photo", () => this.bot.api.sendPhoto(chatId, new InputFile(filePath), { caption }));
-    const msgId = String(sent.message_id);
+    const [msgId] = await this.sendAttachment(chatId, filePath, "photo", caption);
     this.recordOutbound(chatId, msgId, `[Photo] ${caption ?? ""}`);
     return msgId;
   }
 
   async sendDocument(chatId: string, filePath: string, caption?: string): Promise<string> {
-    if (!existsSync(filePath)) throw new Error(`File not found: ${filePath}`);
-    const sent = await this.retry("sending a file", () => this.bot.api.sendDocument(chatId, new InputFile(filePath), { caption }));
-    const msgId = String(sent.message_id);
+    const [msgId] = await this.sendAttachment(chatId, filePath, "file", caption);
     this.recordOutbound(chatId, msgId, `[Document] ${caption ?? ""}`);
     return msgId;
   }

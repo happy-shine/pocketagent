@@ -170,9 +170,11 @@ pa pairing approve K7M2XQ9A
 | :--- | :--- |
 | `/engine` | Open interactive menu to switch active CLI engine with context handover |
 | `/model` | Select available models for the current engine |
-| `/effort` | Adjust reasoning effort level (`low`, `medium`, `high`, `max`) |
+| `/effort` | Adjust reasoning effort; the levels on offer depend on the engine and model (e.g. `low`, `medium`, `high`, `max`) |
 | `/status` | View active engine, model, current workspace path, and turn count |
-| `/new` | Start a new conversation in a fresh workspace |
+| `/new [engine\|title]` | Start a new conversation in a fresh workspace, optionally on another engine (`/new codex`) or with a title |
+| `/title [text]` | Show or change the current session's title |
+| `/queue <message>` | Run this message after the current task instead of adding it to the task in progress |
 | `/sessions` | List active sessions with inline buttons to switch or inspect |
 | `/btw <question>` | Ask a quick side question without interrupting active tasks |
 | `/stop` | Abort the current running CLI turn |
@@ -243,12 +245,18 @@ The agent keeps one long-term memory that every engine shares: what Claude Code 
 | Command | Description |
 | :--- | :--- |
 | `pa start [-f]` | Start PocketAgent daemon (`-f` for foreground mode) |
-| `pa status` | Check daemon status, PID, and port |
+| `pa status` | Check daemon status, PID, and whether each bot is connected |
 | `pa restart` | Restart the background daemon |
 | `pa stop` | Stop the daemon |
-| `pa doctor` | Health check for environment and installed CLI engines |
-| `pa pairing list` | List pending pairing authorization requests |
+| `pa doctor` | Check Node version, config file, engine CLIs, bot tokens and the port, with a verdict |
+| `pa dashboard` | Open the web dashboard in your browser |
+| `pa skills [list\|sync\|new <name>]` | List, sync or create custom skills shared by all engines |
+| `pa pairing list` | List pending pairing requests with their chat and time left (`-b <bot>` for one bot) |
 | `pa pairing approve <code>` | Approve a pairing code |
+
+Every command takes `-c <path>` for another config file; the `POCKETAGENT_HOME` environment variable moves the default config folder (`~/.pocketagent`). `pa start` and `pa status` point out misspelled settings, bots without a token and unset `${VARIABLES}` in the config.
+
+Saving from the web dashboard changes only the settings you edited: comments and `${VAR}` references stay, and the previous file is kept as `config.yaml.bak`. A bot's persona lives in `~/.pocketagent/agents/<bot id>/SOUL.md` and can be edited in the dashboard.
 
 ---
 

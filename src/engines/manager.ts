@@ -9,7 +9,6 @@ import type {
   EngineAdapter,
   EngineCapabilities,
   EngineEvent,
-  EngineProcess,
   EngineRuntimeConfig,
 } from "./types.js";
 import type { GatewayConfig } from "../config/types.js";
@@ -20,6 +19,9 @@ export class EngineManager {
   private memoryRoot: string;
   private memoryEnabled = false;
   private contextLimitTokens = 0;
+  private closed = false;
+  // What no config change touches
+  private fixed: Pick<EngineRuntimeConfig, "workspaceDir" | "agentsDir" | "apiPort">;
   // What each engine's model list was read with. The lists are cached for a while, and one read before the config
   // changed (another binary, a custom model added) must not outlive that change.
   private capabilitySources = new Map<EngineType, string>();
@@ -28,101 +30,42 @@ export class EngineManager {
   constructor(config: GatewayConfig, log: Logger, apiPort: number, dataDir: string) {
     this.log = log.child({ module: "engine-manager" });
     this.noteCapabilitySources(config);
-
-    const maxProcesses = config.engines.maxProcesses;
-    const idleTimeoutMs = config.engines.idleTimeoutMs;
-    const contextLimitTokens = config.engines.contextLimitTokens;
-    this.contextLimitTokens = contextLimitTokens;
-    const backgroundJobs = config.jobs.enabled;
-    const workspaceDir = `${dataDir}/workspaces`;
-    const agentsDir = `${dataDir}/agents`;
+    this.contextLimitTokens = config.engines.contextLimitTokens;
     this.memoryRoot = `${dataDir}/memory`;
-    const { memoryDir, nativeMemory } = this.memorySettings(config);
+    this.fixed = { workspaceDir: `${dataDir}/workspaces`, agentsDir: `${dataDir}/agents`, apiPort };
 
-    // Initialize Claude adapter
-    const claudeConfig: EngineRuntimeConfig = {
-      type: "claude",
-      binary: config.engines.claude.binary,
-      model: config.engines.claude.model,
-      effort: config.engines.claude.effort,
-      extraArgs: config.engines.claude.extraArgs,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      workspaceDir,
-      apiPort,
-      agentsDir,
-      backgroundJobs,
-      customModels: config.engines.claude.customModels,
-      memoryDir,
-      nativeMemory,
-    };
-    this.adapters.set("claude", new ClaudeEngineAdapter(claudeConfig, this.log));
+    this.adapters.set("claude", new ClaudeEngineAdapter(this.runtimeConfig(config, "claude"), this.log));
+    this.adapters.set("agy", new AgyEngineAdapter(this.runtimeConfig(config, "agy"), this.log));
+    this.adapters.set("codex", new CodexEngineAdapter(this.runtimeConfig(config, "codex"), this.log));
+    this.adapters.set("grok", new GrokEngineAdapter(this.runtimeConfig(config, "grok"), this.log));
+  }
 
-    // Initialize Agy adapter
-    const agyConfig: EngineRuntimeConfig = {
-      type: "agy",
-      binary: config.engines.agy.binary,
-      model: config.engines.agy.model,
-      effort: config.engines.agy.effort,
-      extraArgs: config.engines.agy.extraArgs,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      workspaceDir,
-      apiPort,
-      agentsDir,
-      backgroundJobs,
-      customModels: config.engines.agy.customModels,
-      memoryDir,
-      nativeMemory,
+  /** An engine's settings as its adapter takes them, when it is made and whenever the config changes. */
+  private runtimeConfig(config: GatewayConfig, type: EngineType): EngineRuntimeConfig {
+    const engine = config.engines[type];
+    return {
+      type,
+      binary: engine.binary,
+      model: engine.model,
+      effort: engine.effort,
+      extraArgs: engine.extraArgs,
+      customModels: engine.customModels,
+      maxProcesses: config.engines.maxProcesses,
+      idleTimeoutMs: config.engines.idleTimeoutMs,
+      contextLimitTokens: config.engines.contextLimitTokens,
+      backgroundJobs: config.jobs.enabled,
+      ...this.fixed,
+      ...this.memorySettings(config),
+      ...(type === "codex"
+        ? {
+            codex: {
+              sandbox: config.engines.codex.sandbox,
+              approvalPolicy: config.engines.codex.approvalPolicy,
+              appServer: config.engines.codex.appServer,
+            },
+          }
+        : {}),
     };
-    this.adapters.set("agy", new AgyEngineAdapter(agyConfig, this.log));
-
-    // Initialize Codex adapter
-    const codexConfig: EngineRuntimeConfig = {
-      type: "codex",
-      binary: config.engines.codex.binary,
-      model: config.engines.codex.model,
-      effort: config.engines.codex.effort,
-      extraArgs: config.engines.codex.extraArgs,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      workspaceDir,
-      apiPort,
-      agentsDir,
-      backgroundJobs,
-      customModels: config.engines.codex.customModels,
-      memoryDir,
-      nativeMemory,
-      codex: {
-        sandbox: config.engines.codex.sandbox,
-        approvalPolicy: config.engines.codex.approvalPolicy,
-        appServer: config.engines.codex.appServer,
-      },
-    };
-    this.adapters.set("codex", new CodexEngineAdapter(codexConfig, this.log));
-
-    // Initialize Grok adapter
-    const grokConfig: EngineRuntimeConfig = {
-      type: "grok",
-      binary: config.engines.grok.binary,
-      model: config.engines.grok.model,
-      effort: config.engines.grok.effort,
-      extraArgs: config.engines.grok.extraArgs,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      workspaceDir,
-      apiPort,
-      agentsDir,
-      backgroundJobs,
-      customModels: config.engines.grok.customModels,
-      memoryDir,
-      nativeMemory,
-    };
-    this.adapters.set("grok", new GrokEngineAdapter(grokConfig, this.log));
   }
 
   /**
@@ -170,11 +113,6 @@ export class EngineManager {
     }
   }
 
-  acquire(session: Session, botId: string, botExtraArgs?: string[], identity?: BotIdentity): EngineProcess {
-    const adapter = this.getAdapter(session.activeEngine);
-    return adapter.acquire(session, botId, botExtraArgs, identity);
-  }
-
   async *sendMessage(
     session: Session,
     text: string,
@@ -182,6 +120,12 @@ export class EngineManager {
     botExtraArgs?: string[],
     identity?: BotIdentity,
   ): AsyncGenerator<EngineEvent> {
+    // A message queued behind a turn that the stop just ended must not start an engine nobody is left to watch
+    if (this.closed) {
+      yield { type: "error", message: "The gateway is stopping" };
+      yield { type: "result", isError: true };
+      return;
+    }
     const adapter = this.getAdapter(session.activeEngine);
     yield* adapter.sendMessage(session, text, botId, botExtraArgs, identity);
   }
@@ -195,9 +139,12 @@ export class EngineManager {
     this.adapters.get(activeEngine)?.release(sessionId);
   }
 
-  hasProcess(sessionId: string, activeEngine: EngineType): boolean {
-    const adapter = this.adapters.get(activeEngine);
-    return Boolean(adapter && adapter.hasProcess(sessionId));
+  /**
+   * Ends what every engine still runs for a session, for when the session goes away: after a switch of engine, the
+   * one used before keeps its idle process in the session's workspace.
+   */
+  releaseAll(sessionId: string): void {
+    for (const adapter of this.adapters.values()) adapter.release(sessionId);
   }
 
   isBusy(sessionId: string, activeEngine: EngineType): boolean {
@@ -221,77 +168,8 @@ export class EngineManager {
 
   updateConfig(config: GatewayConfig): void {
     this.noteCapabilitySources(config);
-    const maxProcesses = config.engines.maxProcesses;
-    const idleTimeoutMs = config.engines.idleTimeoutMs;
-    const contextLimitTokens = config.engines.contextLimitTokens;
-    this.contextLimitTokens = contextLimitTokens;
-    const backgroundJobs = config.jobs.enabled;
-    const { memoryDir, nativeMemory } = this.memorySettings(config);
-
-    const claude = this.adapters.get("claude");
-    claude?.updateConfig({
-      binary: config.engines.claude.binary,
-      model: config.engines.claude.model,
-      effort: config.engines.claude.effort,
-      extraArgs: config.engines.claude.extraArgs,
-      customModels: config.engines.claude.customModels,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      backgroundJobs,
-      memoryDir,
-      nativeMemory,
-    });
-
-    const agy = this.adapters.get("agy");
-    agy?.updateConfig({
-      binary: config.engines.agy.binary,
-      model: config.engines.agy.model,
-      effort: config.engines.agy.effort,
-      extraArgs: config.engines.agy.extraArgs,
-      customModels: config.engines.agy.customModels,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      backgroundJobs,
-      memoryDir,
-      nativeMemory,
-    });
-
-    const codex = this.adapters.get("codex");
-    codex?.updateConfig({
-      binary: config.engines.codex.binary,
-      model: config.engines.codex.model,
-      effort: config.engines.codex.effort,
-      extraArgs: config.engines.codex.extraArgs,
-      customModels: config.engines.codex.customModels,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      backgroundJobs,
-      memoryDir,
-      nativeMemory,
-      codex: {
-        sandbox: config.engines.codex.sandbox,
-        approvalPolicy: config.engines.codex.approvalPolicy,
-        appServer: config.engines.codex.appServer,
-      },
-    });
-
-    const grok = this.adapters.get("grok");
-    grok?.updateConfig({
-      binary: config.engines.grok.binary,
-      model: config.engines.grok.model,
-      effort: config.engines.grok.effort,
-      extraArgs: config.engines.grok.extraArgs,
-      customModels: config.engines.grok.customModels,
-      maxProcesses,
-      idleTimeoutMs,
-      contextLimitTokens,
-      backgroundJobs,
-      memoryDir,
-      nativeMemory,
-    });
+    this.contextLimitTokens = config.engines.contextLimitTokens;
+    for (const [type, adapter] of this.adapters) adapter.updateConfig(this.runtimeConfig(config, type));
   }
 
   async getAllCapabilities(forceRefresh?: boolean): Promise<Record<string, EngineCapabilities>> {
@@ -306,9 +184,17 @@ export class EngineManager {
     return result;
   }
 
+  /** True once the gateway is stopping: no engine is started any more, and what a killed turn says is not news. */
+  isClosed(): boolean {
+    return this.closed;
+  }
+
+  /**
+   * Ends every engine process. All engines at once: the caller has a few seconds for the whole stop, and each
+   * engine may use most of that waiting for a process that ignores the first signal.
+   */
   async shutdown(): Promise<void> {
-    for (const adapter of this.adapters.values()) {
-      await adapter.shutdown();
-    }
+    this.closed = true;
+    await Promise.all([...this.adapters.values()].map((adapter) => adapter.shutdown()));
   }
 }

@@ -25,7 +25,7 @@ const CREDENTIALS_NOTE =
 
 export const WORKING_STYLE_NOTE =
   "## Working style\n" +
-  "- **Always acknowledge before tools**: Whenever handling a user request that involves calling tools (running commands, reading/editing files, searching, querying APIs, or research), ALWAYS output a brief, natural one-sentence response/heads-up to the chat *first* before calling your first tool (e.g. confirming what you are looking into or checking, in your persona). That text reaches the user immediately, eliminating wait anxiety.\n" +
+  "- **Always acknowledge before tools**: Whenever handling a user request that involves calling tools (running commands, reading/editing files, searching, querying APIs, or research), ALWAYS output a brief, natural one-sentence response/heads-up to the chat *first* before calling your first tool (e.g. confirming what you are looking into or checking, in your persona). It tells the user at once that you are on it.\n" +
   "- Keep this heads-up concise, conversational and natural (1 sentence). Speak like a human teammate; never dump raw tool or command names.\n" +
   "- Each step costs several seconds, so do more per step: put related checks and edits into one script or command instead of tiny single-line commands, and do not re-check a file you just inspected.\n" +
   "- Report only what actually happened. Never claim an action was done before it actually was.";
@@ -124,7 +124,7 @@ export function buildSystemPromptParts(input: SystemPromptPartsInput): string[] 
   }
 
   parts.push(getTelegramFileSkill(input.apiPort, input.chatId, input.botId, input.isGroup));
-  parts.push(getSoulEditorSkill(input.apiPort, input.botId));
+  parts.push(getSoulEditorSkill(input.apiPort, input.botId, input.isGroup));
   parts.push(getSchedulerSkill(input.apiPort, input.botId, input.chatId));
   if (input.backgroundJobs) {
     parts.push(getBackgroundJobSkill(input.apiPort, input.botId, input.chatId));

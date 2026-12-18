@@ -65,6 +65,24 @@ function moveDir(from: string, to: string): void {
   }
 }
 
+/**
+ * Puts a link to the directory `target` at `path`, after `clear` has made room there. The link is made first, under
+ * another name: where links cannot be made (Windows without Developer Mode), what is at `path` stays.
+ */
+function linkDir(target: string, path: string, clear?: () => void): void {
+  const pending = join(dirname(path), `.linking-${basename(path)}`);
+  rmSync(pending, { force: true });
+  // A junction needs no privilege on Windows
+  symlinkSync(target, pending, process.platform === "win32" ? "junction" : "dir");
+  try {
+    clear?.();
+    renameSync(pending, path);
+  } catch (err) {
+    rmSync(pending, { force: true });
+    throw err;
+  }
+}
+
 /** Directory name for a skill: lower case, with letters and digits of any script. */
 function toSkillDirName(name: string): string {
   return name.trim().toLowerCase().replace(/[^\p{L}\p{N}_-]+/gu, "-").replace(/^-+|-+$/g, "");
@@ -78,6 +96,8 @@ export class SkillRegistry {
   readonly claudeSkillsDir: string;
   readonly codexSkillsDir: string;
   readonly grokSkillsDir: string;
+  // Links of the user's that sync has already said it leaves alone
+  private warned = new Set<string>();
 
   constructor(opts?: SkillRegistryOptions) {
     const home = homedir();
@@ -150,6 +170,18 @@ export class SkillRegistry {
           // Linked to the hub, or the hub links here
           if (inHub && inHub === realPathOf(src)) continue;
           const isLink = lstatSync(src).isSymbolicLink();
+          if (isLink) {
+            // The user's own link, e.g. to a checkout they keep working in: it stays, and the hub links to the same
+            // place instead of holding a copy that would go stale
+            if (!inHub) linkDir(realpathSync.native(src), hubSkillDir, () => rmSync(hubSkillDir, { force: true }));
+            // The hub has another skill of this name: the other CLIs get that one, this CLI keeps the user's.
+            // A link into the hub is ours and is put right below
+            else if (!this.linksIntoHub(src, hubReal) && !this.warned.has(src)) {
+              this.warned.add(src);
+              console.warn(`Skill "${name}" of ${type} is your own link to another skill than "${name}" in the hub. It is left as it is, so ${type} does not get the hub's`);
+            }
+            continue;
+          }
           if (!inHub) {
             // Copied under another name first: a copy that fails halfway must not pass for the skill
             const partial = join(this.hubDir, `.partial-${name}`);
@@ -162,18 +194,15 @@ export class SkillRegistry {
               rmSync(partial, { recursive: true, force: true });
               throw err;
             }
-            rmSync(src, { recursive: true, force: true });
-          } else if (isLink) {
-            rmSync(src, { force: true });
+            linkDir(hubSkillDir, src, () => rmSync(src, { recursive: true, force: true }));
           } else {
             // Another skill of the same name: the hub's is used, this one is kept aside
             const backups = join(this.hubDir, ".replaced");
             mkdirSync(backups, { recursive: true });
             const kept = join(backups, `${name}-${type}-${Date.now()}`);
-            moveDir(src, kept);
+            linkDir(hubSkillDir, src, () => moveDir(src, kept));
             console.warn(`Skill "${name}" of ${type} differs from the one in the hub, which is used instead. The replaced copy is in ${kept}`);
           }
-          symlinkSync(hubSkillDir, src, "dir");
         } catch (err) {
           console.warn(`Could not sync skill ${src}: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -190,11 +219,12 @@ export class SkillRegistry {
           if (stat) {
             // A real directory left here could not be ingested (see above); it stays as it is
             if (!stat.isSymbolicLink() || realPathOf(link) === realPathOf(hubSkillDir)) continue;
-            rmSync(link, { force: true });
+            // So does a link to somewhere else, also one whose target is missing: it is the user's (see 3)
+            if (!this.linksIntoHub(link, hubReal)) continue;
           }
-          symlinkSync(hubSkillDir, link, "dir");
-        } catch {
-          // Ignore symlink failure
+          linkDir(hubSkillDir, link, () => rmSync(link, { force: true }));
+        } catch (err) {
+          console.warn(`Could not link skill ${name} into ${dir}: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -206,13 +236,18 @@ export class SkillRegistry {
         for (const entry of readdirSync(dir, { withFileTypes: true })) {
           const link = join(dir, entry.name);
           if (!entry.isSymbolicLink() || existsSync(link)) continue;
-          const parent = dirname(resolve(dir, readlinkSync(link)));
-          if (parent === resolve(this.hubDir) || parent === hubReal) rmSync(link, { force: true });
+          if (this.linksIntoHub(link, hubReal)) rmSync(link, { force: true });
         }
       } catch {}
     }
 
     return this.list();
+  }
+
+  /** Whether a link in a CLI folder is one of ours, pointing at an entry of the hub (which may be gone). */
+  private linksIntoHub(link: string, hubReal: string): boolean {
+    const parent = dirname(resolve(dirname(link), readlinkSync(link)));
+    return parent === resolve(this.hubDir) || parent === hubReal;
   }
 
   /**

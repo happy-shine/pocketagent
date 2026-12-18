@@ -2,11 +2,14 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { join } from "node:path";
 import {
   deleteMemoryFile,
+  indexLineFor,
   isMemoryFileName,
   MEMORY_INDEX,
   memoryDirFor,
+  pruneMemoryTrash,
   readIndex,
   redactSecrets,
+  repairIndex,
   type MemoryScope,
 } from "./store.js";
 
@@ -110,7 +113,7 @@ export class MemoryWriter {
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, file), text.endsWith("\n") ? text : `${text}\n`, "utf-8");
     const meta = parseMemoryMeta(text);
-    this.upsertIndexLine(dir, file, `- [${meta.name || file.replace(/\.md$/, "")}](${file}) — ${meta.description ?? ""}`.trimEnd());
+    this.upsertIndexLine(dir, file, indexLineFor(file, meta.name, meta.description));
     return file;
   }
 
@@ -119,7 +122,11 @@ export class MemoryWriter {
     const dir = this.scopeDir(scope, ref);
     this.checkName(file);
     const text = this.read(dir, file);
-    if (!deleteMemoryFile(dir, file)) throw new MemoryError(`no such memory: ${file}`);
+    // What the review tidied away can be put back for a while. What a person asked to forget, what is private and
+    // what holds a credential is gone at once: the agents can read every file in the store, its trash included.
+    const tidying = reason === "merged" || reason === "obsolete" || reason === "incorrect";
+    const keep = tidying && redactSecrets(text).found === 0;
+    if (!deleteMemoryFile(dir, file, Date.now(), keep)) throw new MemoryError(`no such memory: ${file}`);
     mkdirSync(this.root, { recursive: true });
     appendFileSync(
       join(this.root, TOMBSTONES_FILE),
@@ -185,6 +192,12 @@ export class MemoryWriter {
   /** The store's index as the agents see it in their prompt. */
   indexText(scope: MemoryScope, ref: ScopeRef): string {
     return readIndex(this.scopeDir(scope, ref)).text.trim();
+  }
+
+  /** Makes a store's index agree with its files (see repairIndex), and empties its trash of what is old. */
+  tidy(scope: MemoryScope, ref: ScopeRef, now = Date.now()): { dropped: string[]; added: string[]; purged: string[] } {
+    const dir = this.scopeDir(scope, ref);
+    return { ...repairIndex(dir), purged: pruneMemoryTrash(dir, now) };
   }
 
   /** Memories in the given stores whose aliases appear in text (for keyword recall). */

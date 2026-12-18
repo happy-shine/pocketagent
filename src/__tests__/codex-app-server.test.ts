@@ -112,6 +112,7 @@ describe.skipIf(process.platform === "win32")("Codex app-server", () => {
   it("answers every message of a conversation from one process", async () => {
     expect(await send("one")).toEqual([
       { type: "session_started", sessionId: "thread-new" },
+      { type: "tool_started", name: "Network", detail: "Reconnecting... 2/5 (websocket closed by server)" },
       { type: "tool_started", name: "Bash", detail: "ls" },
       { type: "preview", text: "ans" },
       { type: "preview", text: "answer" },

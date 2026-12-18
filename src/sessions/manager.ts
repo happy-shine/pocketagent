@@ -238,6 +238,7 @@ export class SessionManager {
       text: string;
       engine?: EngineType;
       author?: string;
+      replyPrefix?: number;
     },
   ): void {
     const session = this.findSession(sessionId);
@@ -251,6 +252,7 @@ export class SessionManager {
       text: turn.text,
       engine: turn.engine ?? session.activeEngine,
       author: turn.author,
+      ...(turn.replyPrefix ? { replyPrefix: turn.replyPrefix } : {}),
     });
 
     if (session.turns.length > MAX_TURNS_HISTORY) {
@@ -414,8 +416,15 @@ export class SessionManager {
 
   async flushAll(): Promise<void> {
     if (!this.store) return;
+    // One chat that cannot be written must not cost the others what they have not saved yet
+    let failure: unknown;
     for (const [chatId] of this.chats) {
-      await this.flush(chatId);
+      try {
+        await this.flush(chatId);
+      } catch (err) {
+        failure ??= err;
+      }
     }
+    if (failure) throw failure;
   }
 }

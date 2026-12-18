@@ -1,10 +1,10 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, writeFileSync, readFileSync } from "node:fs";
+import { mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
-import { buildContextHandoverPrimer, getDeltaTurnsForEngine } from "../../sessions/handover.js";
+import { buildContextHandoverPrimer, buildContextUpdate } from "../../sessions/handover.js";
 import { buildSystemPromptParts, prioritizeSystemPromptParts } from "../prompt.js";
 import type {
   BotIdentity,
@@ -24,21 +24,30 @@ import {
 import { discoverCodexCapabilities } from "./discovery.js";
 import { buildCodexSpawnArgs, mapCodexEvent, parseCodexJsonLine } from "./parser.js";
 import { findCodexRollout, readCodexContextSize } from "./rollout.js";
+import { engineEnv } from "../env.js";
 import { LineReader } from "../line-reader.js";
-import { collectStderr, describeExit, handleProcessErrors, terminate } from "../process-errors.js";
+import {
+  collectStderr,
+  describeExit,
+  describeSpawnFailure,
+  handleProcessErrors,
+  terminate,
+  terminateAll,
+} from "../process-errors.js";
 import { TextBlocks } from "../text-blocks.js";
 import { markMemorySeen, sessionMemorySnapshot, takeMemoryUpdate } from "../../memory/prompt.js";
 
 // Reasoning efforts Codex models take; an effort another engine left on the session (or a typo) is not passed on
 const CODEX_EFFORTS = new Set(["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]);
 
-// The last one: the user switched Codex to another model provider, which it does not allow within a thread
-const RESUME_FAILED_RE = /no rollout found|thread not found|session not found|cannot change this thread's model provider/i;
+// "invalid session id": the stored id is not one Codex could have given. The last one: the user switched Codex to
+// another model provider, which it does not allow within a thread
+const RESUME_FAILED_RE = /no rollout found|thread not found|session not found|invalid session id|cannot change this thread's model provider/i;
 
 type TurnOutcome = "ok" | "resume_failed";
 
 interface CodexEngineProcess extends EngineProcess {
-  // Set while the conversation runs on a `codex app-server`
+  // Set while the conversation runs on a `codex app-server`; a turn on `codex exec` has none
   server?: CodexAppServer;
   // Digest of the workspace instructions without the memory, whose changes reach the conversation in its messages
   rules?: string;
@@ -66,6 +75,8 @@ export class CodexEngineAdapter implements EngineAdapter {
   private interrupted = new Set<string>();
   // Rollout file of each Codex thread, once found
   private rollouts = new Map<string, string>();
+  // Every Codex process that has not ended yet, also those already told to
+  private children = new Set<ChildProcess>();
   private config: EngineRuntimeConfig;
   private log: Logger;
 
@@ -179,11 +190,6 @@ export class CodexEngineAdapter implements EngineAdapter {
     // Context Handover check
     let fullPrompt = text;
     if (!session.codexSessionId) {
-      let agentsMdContent = "";
-      try {
-        agentsMdContent = readFileSync(join(ep.workspaceDir, "AGENTS.md"), "utf-8");
-      } catch {}
-
       if (session.turns && session.turns.length > 0) {
         const primer = buildContextHandoverPrimer(session, "codex", ep.workspaceDir, undefined, text);
         if (primer) {
@@ -191,18 +197,15 @@ export class CodexEngineAdapter implements EngineAdapter {
         }
       }
 
-      if (agentsMdContent) {
-        fullPrompt = `<pocketagent-system>\n${agentsMdContent}\n</pocketagent-system>\n\n${fullPrompt}`;
-        markMemorySeen(session, "codex", ep.promptMemory);
-      }
+      // Codex reads the workspace's AGENTS.md itself when it starts a thread, and the memory with it
+      let hasRules = false;
+      try {
+        hasRules = statSync(join(ep.workspaceDir, "AGENTS.md")).size > 0;
+      } catch {}
+      if (hasRules) markMemorySeen(session, "codex", ep.promptMemory);
     } else if (session.codexSessionId && session.lastEngine && session.lastEngine !== "codex") {
-      const deltaTurns = getDeltaTurnsForEngine(session, "codex", text);
-      if (deltaTurns.length > 0) {
-        const deltaLines = deltaTurns.map(
-          (t) => `[${t.role === "assistant" ? `Assistant (${t.engine})` : "User"}]: ${t.text}`,
-        );
-        fullPrompt = `[Context Update while you were away]\n${deltaLines.join("\n")}\n\n${text}`;
-      }
+      const update = buildContextUpdate(session, "codex", text);
+      if (update) fullPrompt = `${update}\n\n${text}`;
     }
 
     const memoryUpdate = takeMemoryUpdate(this.config.memoryDir, botId, session, "codex");
@@ -240,9 +243,22 @@ export class CodexEngineAdapter implements EngineAdapter {
   private async *serverTurn(turn: CodexTurn): AsyncGenerator<EngineEvent, TurnOutcome | "unsupported"> {
     const { session, ep, model, effort } = turn;
     const { binary, codex } = this.config;
-    if (!codex?.appServer || this.execOnly.has(binary)) return "unsupported";
+    const stop = () => {
+      ep.server?.stop();
+      ep.server = undefined;
+    };
+    // A server left from an earlier turn would keep the thread loaded while `codex exec` writes to it, and /stop
+    // would go to it instead of the turn
+    if (!codex?.appServer || this.execOnly.has(binary)) {
+      stop();
+      return "unsupported";
+    }
     const extraArgs = appServerExtraArgs(turn.extraArgs);
-    if (!extraArgs) return "unsupported";
+    if (!extraArgs) {
+      this.log.info({ sessionId: session.sessionId, extraArgs: turn.extraArgs }, "The Codex app-server does not take one of these options, using codex exec");
+      stop();
+      return "unsupported";
+    }
 
     const args = buildAppServerArgs({
       extraArgs,
@@ -265,19 +281,16 @@ export class CodexEngineAdapter implements EngineAdapter {
       yield { type: "error", message };
       yield { type: "result", result: message, isError: true };
     };
-    const stop = () => {
-      ep.server?.stop();
-      ep.server = undefined;
-    };
 
     if (!server) {
       this.log.info({ sessionId: session.sessionId, args, thread: session.codexSessionId }, "Starting Codex app-server");
       const proc = spawn(binary, args, {
         stdio: ["pipe", "pipe", "pipe"],
         cwd: ep.workspaceDir,
-        env: { ...process.env, POCKETAGENT_SESSION_ID: session.sessionId },
+        env: engineEnv({ POCKETAGENT_SESSION_ID: session.sessionId }),
       });
       handleProcessErrors(proc, this.log, session.sessionId);
+      this.track(proc);
       ep.process = proc;
       ep.stderr = collectStderr(proc);
       server = ep.server = new CodexAppServer(proc, settings);
@@ -291,6 +304,12 @@ export class CodexEngineAdapter implements EngineAdapter {
         }
         if (released()) {
           yield* fail("Codex was stopped");
+          return "ok";
+        }
+        // No such program: `codex exec` would not start either
+        const notStarted = describeSpawnFailure("Codex", proc);
+        if (notStarted) {
+          yield* fail(notStarted);
           return "ok";
         }
         // An old CLI, or one that cannot start at all: `codex exec` works, or says what is wrong
@@ -323,6 +342,7 @@ export class CodexEngineAdapter implements EngineAdapter {
     const blocks = new TextBlocks();
     let preview = { item: "", text: "" };
     let lastError: string | undefined;
+    let reconnecting: string | undefined;
     let completed: Record<string, unknown> | undefined;
     let outputTokens = 0;
     try {
@@ -337,8 +357,17 @@ export class CodexEngineAdapter implements EngineAdapter {
             const message = turnErrorMessage(note.params.error);
             // A message cut off by it is written anew
             preview.text = "";
-            if (note.params.willRetry) this.log.info({ sessionId: session.sessionId, message }, "Codex reconnecting");
-            else lastError = message;
+            if (!note.params.willRetry) {
+              lastError = message;
+            } else {
+              this.log.info({ sessionId: session.sessionId, message }, "Codex reconnecting");
+              // Shown as a step, so that the chat does not look stuck for as long as the network is away
+              if (message !== reconnecting) {
+                blocks.close();
+                yield { type: "tool_started", name: "Network", detail: message };
+              }
+              reconnecting = message;
+            }
           } else if (note.method === "warning") {
             this.log.info({ sessionId: session.sessionId, message: note.params.message }, "Codex warning");
           } else if (note.method === "thread/tokenUsage/updated" && note.params.turnId === server.turnId) {
@@ -361,6 +390,7 @@ export class CodexEngineAdapter implements EngineAdapter {
               continue;
             }
             blocks.close();
+            reconnecting = undefined;
             yield ev;
           }
         }
@@ -394,13 +424,26 @@ export class CodexEngineAdapter implements EngineAdapter {
     if (model) extraArgs.push("--model", model);
     if (effort) extraArgs.push("-c", `model_reasoning_effort=${effort}`);
 
+    const approvalPolicy = this.config.codex?.approvalPolicy ?? "never";
+    // "untrusted" has Codex ask before commands, and only the app-server can be asked. `codex exec` has no such
+    // policy; its nearest, "on-request", asks for nothing in an unrestricted sandbox, so every command would run.
+    // Said plainly instead of running the turn with less care than was configured.
+    if (approvalPolicy === "untrusted") {
+      const message =
+        'engines.codex.approvalPolicy "untrusted" needs the Codex app-server, which is not in use for this turn ' +
+        "(it could not be started, or the extra arguments keep it off). Set the policy to on-request or never, or remove those arguments.";
+      this.log.warn({ sessionId: session.sessionId }, message);
+      yield { type: "error", message };
+      yield { type: "result", result: message, isError: true };
+      return "ok";
+    }
     const spawnCmd = buildCodexSpawnArgs({
       binary: this.config.binary,
       prompt: turn.prompt,
       engineSessionId: session.codexSessionId,
       extraArgs,
       sandbox: this.config.codex?.sandbox ?? "danger-full-access",
-      approvalPolicy: this.config.codex?.approvalPolicy ?? "never",
+      approvalPolicy,
       nativeMemory: this.config.nativeMemory,
       autoCompactTokens: this.config.contextLimitTokens,
       writableDirs: ep.promptMemory ? [ep.promptMemory.chat.dir, ep.promptMemory.bot.dir] : undefined,
@@ -410,16 +453,17 @@ export class CodexEngineAdapter implements EngineAdapter {
     const proc = spawn(spawnCmd.cmd, spawnCmd.args, {
       stdio: ["pipe", "pipe", "pipe"],
       cwd: ep.workspaceDir,
-      env: { ...process.env, POCKETAGENT_SESSION_ID: session.sessionId },
+      env: engineEnv({ POCKETAGENT_SESSION_ID: session.sessionId }),
     });
     ep.process = proc;
     handleProcessErrors(proc, this.log, session.sessionId);
+    this.track(proc);
 
     let processError: string | undefined;
     // "exit" rather than "close": a command Codex left running may hold the pipes open long after it is gone
     const closed = new Promise<number | null>((resolve) => {
       proc.once("error", (err) => {
-        processError = err.message;
+        processError = describeSpawnFailure("Codex", proc, err) ?? err.message;
         // A process that never started emits no "exit"
         if (proc.pid === undefined) resolve(null);
       });
@@ -449,17 +493,21 @@ export class CodexEngineAdapter implements EngineAdapter {
     for await (const line of lines) {
       const jsonEvent = parseCodexJsonLine(line);
       if (!jsonEvent) continue;
-      if (jsonEvent.type === "turn.completed") recordTurnOutput(session, jsonEvent.usage);
+      if (jsonEvent.type === "turn.completed") {
+        recordTurnOutput(session, jsonEvent.usage);
+        // Whatever Codex reported on the way, the turn got through
+        if (lastError) this.log.info({ sessionId: session.sessionId, message: lastError }, "Codex reported an error, then completed the turn");
+        lastError = undefined;
+      }
 
       const events = mapCodexEvent(jsonEvent);
       for (const ev of events) {
         if (ev.type === "error") {
-          // Codex reports retry progress as an error. Once forwarded, an error
-          // permanently marks the turn failed in the shared response collector.
-          const match = jsonEvent.type === "error" && /^Reconnecting(?:\.{3}|…)\s+(\d+\/\d+)\b/i.exec(ev.message.trim());
-          if (match) {
-            retry = match[1];
-            this.log.info({ sessionId: session.sessionId, attempt: retry }, "Codex reconnecting");
+          // Codex reports retry progress as an error ("Reconnecting... 2/5", "Reconnecting... waiting for network")
+          const reconnecting = jsonEvent.type === "error" && /^Reconnecting\b(?:(?:\.{3}|…)\s*(\d+\/\d+))?/i.exec(ev.message.trim());
+          if (reconnecting) {
+            retry = reconnecting[1] ?? retry;
+            this.log.info({ sessionId: session.sessionId, message: ev.message }, "Codex reconnecting");
             continue;
           }
           lastError = ev.message;
@@ -467,6 +515,9 @@ export class CodexEngineAdapter implements EngineAdapter {
             resumeError = true;
             continue;
           }
+          // Only `turn.failed` and the exit code say that the turn failed. Once forwarded, an error marks the turn
+          // failed in the shared response collector for good, so this one waits for the turn's end.
+          if (jsonEvent.type === "error") continue;
         }
         if (ev.type === "text" || ev.type === "tool_started") answered = true;
         if (ev.type === "result") {
@@ -495,12 +546,12 @@ export class CodexEngineAdapter implements EngineAdapter {
       yield { type: "result", result: "(Interrupted)", isError: false };
     } else if (result?.isError) {
       yield result;
-    } else if (!result || code !== 0 || processError || lastError) {
+    } else if (!result || code !== 0 || processError) {
       const reason = code === 0 ? "without a terminal event" : `with ${proc.signalCode ?? "code " + code}`;
       const detail = retry ? ` after reconnect attempt ${retry}` : "";
       const tail = stderr();
       const message = lastError ?? processError ?? `Codex exited ${reason}${detail}${tail ? `: ${tail}` : ""}`;
-      if (!lastError) yield { type: "error", message };
+      yield { type: "error", message };
       yield { type: "result", result: message, isError: true };
     } else {
       yield result;
@@ -526,23 +577,17 @@ export class CodexEngineAdapter implements EngineAdapter {
   }
 
   async steer(sessionId: string, text: string): Promise<boolean> {
-    // A message right after the first one finds the turn still starting
-    const deadline = Date.now() + STEER_WAIT_MS;
-    while (Date.now() < deadline) {
-      const ep = this.processes.get(sessionId);
-      if (!ep?.busy || this.interrupted.has(sessionId) || !this.supportsSteer) return false;
-      if (ep.server?.turnId) {
-        try {
-          await ep.server.steer(text);
-          return true;
-        } catch (err) {
-          this.log.info({ sessionId, error: err }, "Codex did not take a message during its turn");
-          return false;
-        }
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    const ep = this.processes.get(sessionId);
+    // A turn on `codex exec` has no server, and nothing to wait for
+    if (!ep?.busy || !ep.server || this.interrupted.has(sessionId) || !this.supportsSteer) return false;
+    try {
+      // A message right after the first one finds the turn still starting
+      await ep.server.steer(text, STEER_WAIT_MS);
+      return true;
+    } catch (err) {
+      this.log.info({ sessionId, error: err instanceof Error ? err.message : err }, "Codex did not take a message during its turn");
+      return false;
     }
-    return false;
   }
 
   sendControl(sessionId: string, request: Record<string, unknown>): boolean {
@@ -592,10 +637,20 @@ export class CodexEngineAdapter implements EngineAdapter {
   async shutdown(): Promise<void> {
     for (const [id, ep] of this.processes) {
       this.clearIdleTimer(id);
-      if (ep.server) ep.server.stop();
-      else if (ep.process) terminate(ep.process);
+      ep.server?.stop();
     }
     this.processes.clear();
+    // The caller exits right after this, before a timer that kills later could fire
+    await terminateAll(this.children);
+  }
+
+  private track(proc: ChildProcess): void {
+    this.children.add(proc);
+    proc.once("exit", () => this.children.delete(proc));
+    // One that never started emits no "exit"
+    proc.once("error", () => {
+      if (proc.pid === undefined) this.children.delete(proc);
+    });
   }
 
   private scheduleIdle(sessionId: string): void {

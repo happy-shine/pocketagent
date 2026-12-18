@@ -125,7 +125,8 @@ describe("who may control a bot", () => {
     const inGroup = pairing.challenge("u1", "Alice", "telegram", "-100");
     expect(pairing.challenge("u1", "Alice", "telegram", "-100").code).toBe(inGroup.code);
     expect(inGroup.code).not.toBe(dm.code);
-    expect(pairing.approve(inGroup.code)).toEqual({ senderId: "u1", chatId: "-100" });
+    // Also where to tell the user, and which chat to open with them
+    expect(pairing.approve(inGroup.code)).toEqual({ senderId: "u1", chatId: "-100", channelType: "telegram", groupId: "-100" });
     expect(existsSync(join(dataDir, "pairing.json"))).toBe(true);
   });
 });

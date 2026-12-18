@@ -68,5 +68,7 @@ it("rejects nonzero exits even after completion", async () => {
 
 it("keeps unrelated errors visible", async () => {
   const error = { type: "error", message: "authentication failed" };
-  expect(await run([retry, error, done])).toMatchObject([error, { type: "result", isError: true }]);
+  expect(await run([retry, error], 1)).toMatchObject([error, { type: "result", isError: true, result: error.message }]);
+  // An error Codex got past is none: only `turn.failed` and the exit code fail a turn that has its result
+  expect(await run([retry, error, answer, done])).toEqual(await run([answer, done]));
 });

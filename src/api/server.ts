@@ -1,5 +1,6 @@
 import { createServer, type Server, type IncomingMessage, type ServerResponse } from "node:http";
-import { readFileSync, writeFileSync, unlinkSync, mkdirSync, existsSync } from "node:fs";
+import { partlySent } from "../util/net-error.js";
+import { readFileSync, writeFileSync, unlinkSync, mkdirSync, existsSync, statSync } from "node:fs";
 import { join, basename } from "node:path";
 import type { Logger } from "pino";
 import type { TelegramAdapter } from "../channels/telegram/adapter.js";
@@ -11,6 +12,8 @@ import { SkillRegistry } from "../skills/index.js";
 import { parseConversationId } from "../sessions/conversation.js";
 import { formatTelegramReply } from "../channels/telegram/rich.js";
 import { getDashboardCsp, getDashboardHtml } from "./dashboard-html.js";
+import { configVersion } from "../config/loader.js";
+import { EngineTypeSchema } from "../config/schema.js";
 import { DEFAULT_SEND_LIMITS, SendLimiter, type SendLimits } from "./send-limiter.js";
 import { MemoryError, MemoryWriter } from "../memory/writer.js";
 import {
@@ -35,7 +38,13 @@ export interface ApiServerConfig {
   allowedChatIds?: Set<string>;
   configPath?: string;
   getConfig?: () => GatewayConfig;
-  onSaveConfig?: (newConfigOrYaml: GatewayConfig | string) => Promise<{ ok: boolean; changes: string[]; error?: string }>;
+  onSaveConfig?: (
+    newConfigOrYaml: GatewayConfig | string,
+    opts: { baseVersion?: string; allowNoBots?: boolean },
+  ) => Promise<{ ok: boolean; changes: string[]; error?: string; conflict?: boolean; code?: string }>;
+  // Whether the sender of the turn running in a session may change settings of the whole bot (its SOUL.md);
+  // undefined when that session has no running turn
+  canManageBot?: (sessionId: string) => boolean | undefined;
   onReloadConfig?: () => Promise<{ ok: boolean; changes: string[] }>;
   getBotsInfo?: () => Array<{
     name: string;
@@ -305,7 +314,14 @@ export class ApiServer {
         res.end("Not found");
       }
     } catch (err) {
-      this.log.error({ error: err instanceof Error ? err.message : String(err) }, "API error");
+      if (err instanceof BodyTooLargeError) {
+        if (!res.headersSent) {
+          res.writeHead(413, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify({ ok: false, error: err.message }));
+        }
+        return;
+      }
+      this.log.error({ method: req.method, path: url.pathname, err }, "API error");
       // A handler may fail after it started responding; writing headers again would throw and crash the gateway
       if (res.headersSent) {
         res.end();
@@ -329,6 +345,7 @@ export class ApiServer {
       config: cfg,
       yaml: yamlStr,
       configPath: cfgPath,
+      version: configVersion(yamlStr),
     }));
   }
 
@@ -339,31 +356,48 @@ export class ApiServer {
       return;
     }
 
-    const body = await readBody(req);
-    let payload: GatewayConfig | string;
+    // The whole config is replaced by what arrives here, so only the two explicit forms are taken: a request with
+    // no body, a partial object or a patch must not be read as "the new config" and wipe the file
+    let parsed: unknown;
     try {
-      const parsed = JSON.parse(body);
-      payload = parsed.yaml !== undefined ? parsed.yaml : (parsed.config !== undefined ? parsed.config : parsed);
+      parsed = JSON.parse(await readBody(req));
     } catch {
-      payload = body;
+      parsed = undefined;
     }
-
-    const result = await this.config.onSaveConfig(payload);
-    if (!result.ok) {
+    const body = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
+    let payload: GatewayConfig | string;
+    if (typeof body.yaml === "string") {
+      payload = body.yaml;
+    } else if (body.config && typeof body.config === "object" && !Array.isArray(body.config)) {
+      payload = body.config as GatewayConfig;
+    } else {
       res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: result.error, changes: result.changes }));
+      res.end(JSON.stringify({ ok: false, error: 'Expected a JSON body with the whole config: {"yaml": "<text>"} or {"config": {...}}' }));
       return;
     }
 
+    const result = await this.config.onSaveConfig(payload, {
+      baseVersion: typeof body.baseVersion === "string" ? body.baseVersion : undefined,
+      allowNoBots: body.force === true,
+    });
     const cfgPath = this.config.configPath ?? join(this.config.dataDir, "config.yaml");
     const yamlStr = existsSync(cfgPath) ? readFileSync(cfgPath, "utf-8") : "";
+    const state = { config: this.config.getConfig?.(), yaml: yamlStr, version: configVersion(yamlStr) };
+    if (!result.ok) {
+      res.writeHead(result.conflict ? 409 : 400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        ok: false,
+        error: result.error,
+        changes: result.changes,
+        code: result.code,
+        // What the file holds now, for the page to base its next attempt on
+        ...(result.conflict ? { conflict: true, ...state } : {}),
+      }));
+      return;
+    }
+
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      ok: true,
-      changes: result.changes,
-      config: this.config.getConfig?.(),
-      yaml: yamlStr,
-    }));
+    res.end(JSON.stringify({ ok: true, changes: result.changes, ...state }));
   }
 
   private async handleGetStatus(res: ServerResponse): Promise<void> {
@@ -420,9 +454,15 @@ export class ApiServer {
   private async handleNewSkill(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
       const body = JSON.parse(await readBody(req));
-      if (!body.name) {
+      if (typeof body?.name !== "string" || !body.name.trim()) {
         res.writeHead(400, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ ok: false, error: "Skill name is required" }));
+        return;
+      }
+      // Checked before anything is created: a bad value used to fail after the skill's folder was already there
+      if (body.description !== undefined && typeof body.description !== "string") {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Skill description must be text" }));
         return;
       }
       const reg = SkillRegistry.getInstance();
@@ -529,14 +569,16 @@ export class ApiServer {
 
   /**
    * The bot and chat an outgoing message goes to. A CLI's call carries its session in the X-PocketAgent-Session
-   * header, which fixes both: naming another chat or bot is refused rather than followed. Other callers (cron,
-   * jobs, scripts) name them in the request, as before.
+   * header, which fixes both: naming another chat or bot is refused rather than followed. Other callers (the
+   * dashboard, scripts) send no header and name them in the request. A header that names no session the gateway
+   * knows is refused: it is a run that has ended (a loop left behind by a scheduled task, say), and treating it as
+   * a header-less call would lift both the binding to its chat and the per-turn limits.
    */
   private bindTarget(
     req: IncomingMessage,
     params: Map<string, string>,
     endpoint: string,
-  ): { ok: true; botId?: string; chatId?: string; threadId?: string; session?: ApiSessionBinding & { id: string } } | { ok: false } {
+  ): { ok: true; botId?: string; chatId?: string; threadId?: string; session?: ApiSessionBinding & { id: string } } | { ok: false; error: string } {
     const header = req.headers["x-pocketagent-session"];
     const sessionId = (Array.isArray(header) ? header[0] : header)?.trim();
     const botId = params.get("bot_id") || undefined;
@@ -549,12 +591,12 @@ export class ApiServer {
     }
     const bound = this.config.resolveSession?.(sessionId);
     if (!bound) {
-      this.log.warn({ endpoint, sessionId, botId, chatId }, "Unknown X-PocketAgent-Session; using the request's bot_id/chat_id");
-      return { ok: true, botId, ...named };
+      this.log.warn({ endpoint, sessionId, botId, chatId }, "Refused a request with an unknown X-PocketAgent-Session");
+      return { ok: false, error: "Unknown session: the run this X-PocketAgent-Session belongs to has ended" };
     }
     if ((botId && botId !== bound.botId) || (chatId && chatId !== bound.chatId)) {
       this.log.warn({ endpoint, sessionId, botId, chatId, boundBotId: bound.botId, boundChatId: bound.chatId }, "Refused a send outside the caller's chat");
-      return { ok: false };
+      return { ok: false, error: "This session can only send to its own chat; omit bot_id/chat_id or use this chat's" };
     }
     return { ok: true, botId: bound.botId, chatId: bound.chatId, threadId: bound.threadId, session: { ...bound, id: sessionId } };
   }
@@ -566,32 +608,36 @@ export class ApiServer {
   }
 
   private async handleSendFile(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
+    const send = (status: number, payload: unknown) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(payload));
+    };
     const params = await readParams(req, url);
     const target = this.bindTarget(req, params, "send-file");
     if (!target.ok) {
-      res.writeHead(403, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: false, error: "This session can only send to its own chat; omit bot_id/chat_id or use this chat's" }));
+      send(403, { ok: false, error: target.error });
       return;
     }
-    const { chatId, botId } = target;
+    const { chatId, botId, session, threadId } = target;
     const filePath = params.get("file_path");
     const caption = params.get("caption") ?? undefined;
 
     if (!chatId || !filePath) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Missing chat_id or file_path" }));
+      send(400, { error: "Missing chat_id or file_path" });
       return;
     }
-    if (!existsSync(filePath)) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: `File not found: ${filePath}` }));
+    let isFile = false;
+    try {
+      isFile = statSync(filePath).isFile();
+    } catch {}
+    if (!isFile) {
+      send(400, { error: existsSync(filePath) ? `Not a file: ${filePath}` : `File not found: ${filePath}` });
       return;
     }
 
-    const channel = this.channelFor(botId, target.session?.channelType);
+    const channel = this.channelFor(botId, session?.channelType);
     if (!channel) {
-      res.writeHead(400, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Missing or unknown bot_id" }));
+      send(400, { error: "Missing or unknown bot_id" });
       return;
     }
 
@@ -599,20 +645,80 @@ export class ApiServer {
     const ext = fileName.toLowerCase().split(".").pop() ?? "";
     const photoExts = ["jpg", "jpeg", "png", "gif", "webp"];
 
-    // Telegram shows the caption on the photo/document itself; Discord only displays message content
-    await inThread(channel, chatId, target.threadId, () => channel.send({
-      chatId,
-      text: channel.type === "telegram" ? "" : caption ?? "",
-      attachments: [{
-        type: photoExts.includes(ext) ? "photo" : "file",
-        path: filePath,
-        caption,
-      }],
-    }));
+    const deliver = () => this.deliver(botId, chatId, session?.id, async () => {
+      // Telegram shows the caption on the photo/document itself; Discord only displays message content
+      const id = await inThread(channel, chatId, threadId, () => channel.send({
+        chatId,
+        text: channel.type === "telegram" ? "" : caption ?? "",
+        attachments: [{
+          type: photoExts.includes(ext) ? "photo" : "file",
+          path: filePath,
+          caption,
+        }],
+      }));
+      return [id];
+    });
 
+    // A file counts towards the turn's messages like any other, so a loop of uploads cannot flood the chat either
+    const result = await this.limited(session, deliver);
+    if (!result.ok) {
+      send(result.status, { ok: false, error: result.error });
+      return;
+    }
     this.log.info({ chatId, filePath }, "Sent file to channel");
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ ok: true, file: fileName }));
+    send(200, { ok: true, file: fileName });
+  }
+
+  /**
+   * Runs a send and tells the turn's progress card to move below what was posted. A failure the platform reports
+   * ("chat not found", file too large) is returned as such: the agent has to know its message did not arrive, and
+   * "Internal server error" told it nothing.
+   */
+  private async deliver(
+    botId: string | undefined,
+    chatId: string,
+    sessionId: string | undefined,
+    send: () => Promise<string[]>,
+  ): Promise<{ ok: true; ids: string[] } | { ok: false; error: string }> {
+    let ids: string[];
+    try {
+      ids = (await send()).filter(Boolean);
+    } catch (err) {
+      const error = err instanceof Error ? err.message : String(err);
+      this.log.warn({ botId, chatId, sessionId, error }, "Could not deliver a message sent through the API");
+      // The parts that arrived are in the chat, so the progress card moves below them all the same
+      if (partlySent(err) && botId) await Promise.resolve(this.config.onMessageSent?.(botId, chatId, sessionId)).catch(() => {});
+      return { ok: false, error: `Not delivered: ${error}` };
+    }
+    if (ids.length > 0 && botId && this.config.onMessageSent) {
+      try {
+        await this.config.onMessageSent(botId, chatId, sessionId);
+      } catch {}
+    }
+    return { ok: true, ids };
+  }
+
+  /** A send by an agent's session goes through its per-turn limits; other callers send directly. */
+  private async limited(
+    session: (ApiSessionBinding & { id: string }) | undefined,
+    deliver: () => Promise<{ ok: true; ids: string[] } | { ok: false; error: string }>,
+  ): Promise<{ ok: true; ids: string[] } | { ok: false; status: number; error: string }> {
+    if (!session) {
+      const sent = await deliver();
+      return sent.ok ? sent : { ...sent, status: 502 };
+    }
+    let failure: string | undefined;
+    const result = await this.sendLimiter.run(session.id, session.turn, async () => {
+      const sent = await deliver();
+      if (!sent.ok) failure = sent.error;
+      return { value: sent.ok ? sent.ids : [], count: sent.ok ? sent.ids.length : 0 };
+    });
+    if (!result.ok) {
+      this.log.warn({ sessionId: session.id, sent: result.sent }, "Agent hit the per-turn message cap");
+      return { ok: false, status: 429, error: `Message limit reached: at most ${result.max} messages per turn. Put the rest in your final reply.` };
+    }
+    if (failure !== undefined) return { ok: false, status: 502, error: failure };
+    return { ok: true, ids: result.value };
   }
 
   private async handleSendMessage(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -623,7 +729,7 @@ export class ApiServer {
     const params = await readParams(req, url);
     const target = this.bindTarget(req, params, "send-message");
     if (!target.ok) {
-      send(403, { ok: false, error: "This session can only send to its own chat; omit bot_id/chat_id or use this chat's" });
+      send(403, { ok: false, error: target.error });
       return;
     }
     const { chatId, botId, session, threadId } = target;
@@ -652,35 +758,15 @@ export class ApiServer {
     if (session && channel.type === "telegram") {
       Object.assign(message, formatTelegramReply(text, { rich: this.config.richMessages?.(botId!) ?? false }));
     }
-    const deliver = async () => {
-      const ids = await inThread(channel, chatId, threadId, async () =>
-        channel.sendMessages ? channel.sendMessages(message) : [await channel.send(message)]);
-      const filtered = ids.filter(Boolean);
-      if (filtered.length > 0 && botId && this.config.onMessageSent) {
-        try {
-          await this.config.onMessageSent(botId, chatId, session?.id);
-        } catch {}
-      }
-      return filtered;
-    };
-
-    if (!session) {
-      send(200, { ok: true, message_ids: await deliver() });
-      return;
-    }
-    const result = await this.sendLimiter.run(session.id, session.turn, async () => {
-      const ids = await deliver();
-      return { value: ids, count: ids.length };
-    });
+    const result = await this.limited(session, () =>
+      this.deliver(botId, chatId, session?.id, () =>
+        inThread(channel, chatId, threadId, async () =>
+          channel.sendMessages ? channel.sendMessages(message) : [await channel.send(message)])));
     if (!result.ok) {
-      this.log.warn({ sessionId: session.id, chatId, sent: result.sent }, "Agent hit the per-turn message cap");
-      send(429, {
-        ok: false,
-        error: `Message limit reached: at most ${result.max} messages per turn. Put the rest in your final reply.`,
-      });
+      send(result.status, { ok: false, error: result.error });
       return;
     }
-    send(200, { ok: true, message_ids: result.value });
+    send(200, { ok: true, message_ids: result.ids });
   }
 
   private async handleCron(req: IncomingMessage, res: ServerResponse, url: URL): Promise<void> {
@@ -731,8 +817,8 @@ export class ApiServer {
     } else if (route === "POST /api/cron/run") {
       sendResult(cron.run(id, callerSessionId));
     } else if (route === "GET /api/cron/runs") {
-      const limit = Number(url.searchParams.get("limit") ?? "") || undefined;
-      const runs = cron.runs(id, limit);
+      const asked = Math.floor(Number(url.searchParams.get("limit") ?? ""));
+      const runs = cron.runs(id, asked > 0 ? Math.min(asked, 1000) : undefined);
       if (runs) {
         send(200, { ok: true, runs });
       } else {
@@ -816,8 +902,12 @@ export class ApiServer {
     const engine = url.searchParams.get("engine") ?? "";
     const event = url.searchParams.get("event") ?? "";
     let payload: Record<string, unknown> = {};
+    // A hook that was killed or timed out while posting must not be answered: answering hands over the waiting
+    // messages, and nobody is left to read them
+    const body = await readBody(req);
+    if (res.destroyed || !res.socket || res.socket.destroyed) return;
     try {
-      const parsed: unknown = JSON.parse(await readBody(req));
+      const parsed: unknown = JSON.parse(body);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
     } catch {
       // The hook input is only used to tell turn ends from other stops
@@ -914,6 +1004,28 @@ export class ApiServer {
       return;
     }
 
+    // SOUL.md goes into every prompt of the bot, in every chat. An agent asked to change it by someone in a group
+    // would let that person steer the bot everywhere, so a CLI's call (it carries its session) is only followed for
+    // its own bot and when the turn's sender is someone the bot trusts. The dashboard sends no session.
+    let boundBotId: string | undefined;
+    if (req.method !== "GET") {
+      const header = req.headers["x-pocketagent-session"];
+      const sessionId = (Array.isArray(header) ? header[0] : header)?.trim();
+      if (sessionId) {
+        const bound = this.config.resolveSession?.(sessionId);
+        const refuse = (error: string) => {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error }));
+        };
+        if (!bound) return refuse("Unknown session: the run this X-PocketAgent-Session belongs to has ended");
+        if (botId && botId !== bound.botId) return refuse("This session can only change its own bot's soul");
+        if (this.config.canManageBot?.(sessionId) !== true) {
+          return refuse("Only the bot's owner or an allow-listed user can change its soul; this turn's sender is not one of them");
+        }
+        botId = boundBotId = bound.botId;
+      }
+    }
+
     if (req.method === "PUT" || req.method === "POST") {
       const body = await readBody(req);
       let content: string;
@@ -921,6 +1033,11 @@ export class ApiServer {
         const parsed = JSON.parse(body);
         content = parsed.content;
         if (typeof content !== "string") throw new Error("content is not a string");
+        if (boundBotId && parsed.bot_id && String(parsed.bot_id) !== boundBotId) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "This session can only change its own bot's soul" }));
+          return;
+        }
         if (!botId && parsed.bot_id) {
           botId = String(parsed.bot_id);
         }
@@ -936,6 +1053,11 @@ export class ApiServer {
         return;
       }
       if (badBotId()) return;
+      if (Buffer.byteLength(content, "utf-8") > MAX_SOUL_BYTES) {
+        res.writeHead(413, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: `SOUL.md is limited to ${MAX_SOUL_BYTES / 1024} KB; it is part of every prompt` }));
+        return;
+      }
 
       const agentsDir = join(this.config.dataDir, "agents");
       const soulPath = join(agentsDir, botId, "SOUL.md");
@@ -976,26 +1098,35 @@ export class ApiServer {
       return;
     }
 
-    const limit = Number(url.searchParams.get("limit")) || 50;
+    const limit = Math.min(Math.max(Math.floor(Number(url.searchParams.get("limit")) || 50), 1), 1000);
     const sender = url.searchParams.get("sender") ?? undefined;
     const search = url.searchParams.get("search") ?? undefined;
 
-    // Prioritize direct cloud history fetch (e.g. Discord) without touching local database
-    let channel: any = botId ? (this.config.getBotChannel?.(botId) ?? this.config.getBotTelegram(botId)) : undefined;
-    if (!channel && this.config.getBotsInfo) {
-      const bots = this.config.getBotsInfo();
-      for (const b of bots) {
-        const ch: any = this.config.getBotChannel?.(b.botId);
-        if (ch && typeof ch.fetchHistory === "function") {
-          channel = ch;
-          break;
-        }
-      }
+    // A platform that keeps history itself (Discord) is asked first. Only bots on the chat's own platform qualify:
+    // asking Discord about a Telegram chat returns nothing, and that used to hide what the local store had.
+    const sessions = (this.config.getAllSessions?.() ?? []) as Array<{ botId?: string; chatId?: string; channelType?: string }>;
+    const known = sessions.filter((s) => s.chatId && parseConversationId(s.chatId).chatId === chatId && (!botId || s.botId === botId));
+    const candidates: Array<[string, string | undefined]> = [];
+    for (const s of known) {
+      if (s.botId && !candidates.some(([id, type]) => id === s.botId && type === s.channelType)) candidates.push([s.botId, s.channelType]);
+    }
+    if (candidates.length === 0) {
+      // A chat no bot has talked in (a channel the bot can only read): any bot may be the one that sees it
+      const bots = botId ? [botId] : (this.config.getBotsInfo?.() ?? []).map((b) => b.botId);
+      for (const id of bots) candidates.push([id, "discord"], [id, "telegram"]);
     }
 
-    if (channel && typeof channel.fetchHistory === "function") {
+    const tried = new Set<unknown>();
+    for (const [candidateBot, channelType] of candidates) {
+      const channel: any = this.config.getBotChannel
+        ? this.config.getBotChannel(candidateBot, channelType)
+        : this.config.getBotTelegram(candidateBot);
+      if (!channel || tried.has(channel) || (channelType && channel.type !== channelType)) continue;
+      tried.add(channel);
+      if (!channel || typeof channel.fetchHistory !== "function") continue;
       try {
         let messages = await channel.fetchHistory(chatId, limit);
+        if (!messages?.length) continue;
         if (sender) {
           messages = messages.filter((m: { sender: string }) => m.sender.toLowerCase().includes(sender.toLowerCase()));
         }
@@ -1003,7 +1134,7 @@ export class ApiServer {
           messages = messages.filter((m: { text: string }) => m.text.toLowerCase().includes(search.toLowerCase()));
         }
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, source: "discord-cloud", count: messages.length, messages }));
+        res.end(JSON.stringify({ ok: true, source: `${channel.type ?? "platform"}-cloud`, count: messages.length, messages }));
         return;
       } catch (err) {
         this.log.error({ err, chatId }, "Failed to fetch cloud chat history");
@@ -1145,7 +1276,14 @@ export class ApiServer {
       res.end(JSON.stringify({ ok: false, error: "Missing botId or chatId" }));
       return;
     }
-    const result = this.config.createSession?.(botId, chatId, engine, model, effort, title) ?? { ok: false, error: "Not supported" };
+    // An engine that does not exist would be stored and fail every later message of the session
+    if (engine !== undefined && engine !== null && engine !== "" && !EngineTypeSchema.safeParse(engine).success) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: `Unknown engine: ${String(engine)}` }));
+      return;
+    }
+    const text = (value: unknown) => (typeof value === "string" && value.trim() ? value : undefined);
+    const result = this.config.createSession?.(String(botId), String(chatId), text(engine) as any, text(model), text(effort), text(title)) ?? { ok: false, error: "Not supported" };
     res.writeHead(result.ok ? 200 : 400, { "Content-Type": "application/json" });
     res.end(JSON.stringify(result));
   }
@@ -1275,10 +1413,27 @@ async function readParams(req: IncomingMessage, url: URL): Promise<Map<string, s
   return params;
 }
 
+// The largest things posted here are a config or a skill file; anything bigger is a mistake or an attack
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_SOUL_BYTES = 64 * 1024;
+
+class BodyTooLargeError extends Error {
+  constructor() {
+    super(`Request body is larger than ${MAX_BODY_BYTES / 1024 / 1024} MB`);
+  }
+}
+
 async function readBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
+  let size = 0;
   for await (const chunk of req) {
-    chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+    size += buf.length;
+    // Read to its end without keeping it: an answer sent while the client is still writing mostly never arrives.
+    // Far past the limit the connection is dropped after all.
+    if (size > MAX_BODY_BYTES * 8) throw new BodyTooLargeError();
+    if (size <= MAX_BODY_BYTES) chunks.push(buf);
   }
+  if (size > MAX_BODY_BYTES) throw new BodyTooLargeError();
   return Buffer.concat(chunks).toString("utf-8");
 }

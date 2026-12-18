@@ -50,7 +50,7 @@ describe("Telegram chat history of the bot's own messages", () => {
     return adapter;
   };
 
-  it("keeps the reply a progress card was edited into, not the card's spinner text", async () => {
+  it("keeps the reply that follows a progress card, not the card's spinner text", async () => {
     const store = new MessageStore(dir);
     store.append("-1", {
       id: "7", ts: 1, sender: "Bob", senderId: "2", text: "看下 NVDA", threadId: "55",
@@ -59,11 +59,13 @@ describe("Telegram chat history of the bot's own messages", () => {
 
     const card = await adapter.send({ chatId: "-1", text: "✶ Thinking…", replyToMessageId: "7", transient: true });
     await adapter.editMessage("-1", card, "⚙ run_command", undefined, undefined, undefined, { transient: true });
-    await adapter.editMessage("-1", card, "NVDA 现在 180");
+    const reply = await adapter.send({ chatId: "-1", text: "NVDA 现在 180", replyToMessageId: "7" });
+    await adapter.deleteMessage("-1", card);
 
-    const own = store.getRecent("-1", 10).filter((m) => m.id === card);
+    const own = store.getRecent("-1", 10).filter((m) => m.senderId === "12345");
     expect(own).toHaveLength(1);
     expect(own[0]).toMatchObject({
+      id: reply,
       text: "NVDA 现在 180",
       senderId: "12345",
       replyToId: "7",

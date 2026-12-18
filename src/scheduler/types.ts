@@ -15,6 +15,10 @@ export interface CronJobState {
   runCount: number;
   consecutiveFailures: number;
   pausedReason?: string;
+  // Set while a run is in progress, so that one cut off by a gateway restart leaves a trace
+  runningSince?: number;
+  // A notice for the task's chat that could not be sent yet; tried again until it goes out
+  pendingNotice?: string;
 }
 
 export interface CronCreator {
@@ -64,6 +68,12 @@ export interface CronExecutionResult {
   status: Exclude<CronRunStatus, "skipped">;
   output?: string;
   error?: string;
+  // With status "error" or "timeout": the failure was not the task's own (its result could not be delivered,
+  // the bot was not connected). The run is recorded as failed but does not count towards pausing the task.
+  transient?: boolean;
+  // The task did not run at all (its bot was not connected). A one-time task is then kept and tried again soon,
+  // where any other outcome is its one run.
+  notRun?: boolean;
   // Set when the job can no longer run at all (bot removed, chat de-authorized) and should be paused
   pauseReason?: string;
 }
@@ -80,6 +90,8 @@ export interface CronRunRecord {
   /** Legacy: records written before full output was kept only have the first 500 characters */
   outputPreview?: string;
   error?: string;
+  /** A failure that did not count towards pausing the task: an undelivered result, a gateway restart */
+  transient?: boolean;
 }
 
 export interface SchedulerSettings {

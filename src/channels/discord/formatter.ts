@@ -1,5 +1,5 @@
 const DISCORD_SPLIT_LIMIT = 1900;
-const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
+const TABLE_SEPARATOR_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 const HORIZONTAL_RULE_RE = /^\s*([-*_])(\s*\1){2,}\s*$/;
 
 /**
@@ -21,7 +21,7 @@ export function formatForDiscord(text: string): string {
       continue;
     }
 
-    if (isTableRow(line) && i + 1 < lines.length && TABLE_SEPARATOR_RE.test(lines[i + 1])) {
+    if (isTableRow(line) && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const header = splitTableRow(line);
       const rows: string[][] = [];
       for (i += 2; i < lines.length && isTableRow(lines[i]); i++) rows.push(splitTableRow(lines[i]));
@@ -53,12 +53,42 @@ function isTableRow(line: string): boolean {
   return t.startsWith("|") && t.length > 1;
 }
 
-function splitTableRow(line: string): string[] {
-  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+/** The line under a table's header. Models also write short ones (|:--|--:|); without a pipe, three dashes are needed. */
+function isTableSeparator(line: string): boolean {
+  return TABLE_SEPARATOR_RE.test(line) && (line.includes("|") || /-{3}/.test(line));
 }
 
-/** Each row becomes "- **first cell** · Header: value · Header: value". */
+/** The cells of a row. A pipe inside `code` or written as \| belongs to its cell. */
+function splitTableRow(line: string): string[] {
+  const row = line.trim();
+  const cells: string[] = [];
+  let cell = "";
+  let endsWithPipe = false;
+  for (let i = 0; i < row.length; i++) {
+    endsWithPipe = false;
+    const ticks = row[i] === "`" ? /^`+/.exec(row.slice(i))![0] : "";
+    const close = ticks ? row.indexOf(ticks, i + ticks.length) : -1;
+    if (ticks && close !== -1) {
+      cell += row.slice(i, close + ticks.length).replace(/\\\|/g, "|");
+      i = close + ticks.length - 1;
+    } else if (row[i] === "\\" && row[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (row[i] === "|") {
+      cells.push(cell);
+      cell = "";
+      endsWithPipe = true;
+    } else {
+      cell += row[i];
+    }
+  }
+  if (!endsWithPipe) cells.push(cell);
+  return cells.slice(1).map((c) => c.trim());
+}
+
+/** Each row becomes "- **first cell** · Header: value · Header: value"; a table with no rows keeps its header. */
 function tableToList(header: string[], rows: string[][]): string[] {
+  if (rows.length === 0) return [header.filter(Boolean).map((h) => `**${stripBold(h)}**`).join(" · ")];
   return rows.map((row) => {
     const [first = "", ...rest] = row;
     const parts = rest
@@ -85,7 +115,8 @@ export function splitDiscordText(text: string, limit = DISCORD_SPLIT_LIMIT): str
   if (text.length <= limit) return [text];
   const chunks: string[] = [];
   let remaining = text;
-  while (remaining.length > 0) {
+  // Discord refuses a message of nothing but blanks
+  while (remaining.trim().length > 0) {
     if (remaining.length <= limit) {
       chunks.push(remaining);
       break;
@@ -100,13 +131,23 @@ export function splitDiscordText(text: string, limit = DISCORD_SPLIT_LIMIT): str
       if (/[\uD800-\uDBFF]/.test(remaining[splitIdx - 1])) splitIdx--;
     }
     let chunk = remaining.slice(0, splitIdx);
+    // A block opened on the chunk's last line would be closed right there, empty; it starts the next chunk instead
+    const lastBreak = chunk.lastIndexOf("\n");
+    const head = chunk.slice(0, lastBreak);
+    if (lastBreak > 0 && /^\s*```[\w+#.-]*\s*$/.test(chunk.slice(lastBreak + 1)) && head.trim() && unclosedFence(head) === null) {
+      splitIdx = lastBreak;
+      chunk = head;
+    }
     const rest = remaining.slice(splitIdx);
     const openFence = unclosedFence(chunk);
     if (openFence !== null) {
       chunk += "\n```";
-      remaining = "```" + openFence + "\n" + rest.replace(/^\n/, "");
+      const after = rest.replace(/^\n/, "");
+      // Cut right before the block's own closing line, there is nothing left of it to reopen
+      remaining = /^```\s*(\n|$)/.test(after) ? after.replace(/^```[^\S\n]*\n?/, "") : "```" + openFence + "\n" + after;
     } else {
-      remaining = rest.trimStart();
+      // The break and blank lines go, but not the indent of the line after them: it is what makes it a nested item
+      remaining = /^ *\n/.test(rest) ? rest.replace(/^\s*\n/, "") : rest.trimStart();
     }
     chunks.push(chunk);
   }

@@ -23,6 +23,8 @@ export function describeJobOutcome(job: BackgroundJob): string {
     case "succeeded":
       return "succeeded";
     case "failed":
+      // The exit code would only be that of the signal that stopped it
+      if (job.stopReason === "output-limit") return "stopped (too much output)";
       return job.exitCode !== undefined ? `failed (exit ${job.exitCode})` : "failed";
     case "timeout":
       return "timed out";
@@ -46,7 +48,10 @@ export function buildJobCallbackPrompt(job: BackgroundJob, logTail: string, logP
       headline = `finished successfully (exit code 0)${took}`;
       break;
     case "failed":
-      headline = `failed with exit code ${job.exitCode ?? "unknown"}${took}`;
+      headline =
+        job.stopReason === "output-limit"
+          ? `was stopped${took}: ${job.error ?? "it wrote too much output"}`
+          : `failed with exit code ${job.exitCode ?? "unknown"}${took}`;
       break;
     case "timeout":
       headline = `was stopped${took}: ${job.error ?? "it reached its time limit"}`;

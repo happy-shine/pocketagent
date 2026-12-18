@@ -100,11 +100,14 @@ describe("send-message API", () => {
       expect(logs.join("")).toContain("without X-PocketAgent-Session");
     });
 
-    it("falls back to the request's target for an unknown session", async () => {
+    it("refuses a session it does not know instead of treating it as a call without one", async () => {
+      // A run that has ended (a loop left behind by a scheduled task) must not gain what the binding withholds:
+      // any chat, and no per-turn limit
       const res = await post("/api/send-message", { bot_id: "tg", chat_id: "555", text: "hi" }, "gone");
-      expect(res.status).toBe(200);
-      expect(channels.tg.send).toHaveBeenCalledWith({ chatId: "555", text: "hi" });
-      expect(logs.join("")).toContain("Unknown X-PocketAgent-Session");
+      expect(res.status).toBe(403);
+      expect((await res.json()).error).toContain("Unknown session");
+      expect(channels.tg.send).not.toHaveBeenCalled();
+      expect(logs.join("")).toContain("unknown X-PocketAgent-Session");
     });
 
     it("binds send-file the same way", async () => {

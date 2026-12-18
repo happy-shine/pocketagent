@@ -1,5 +1,17 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, closeSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  closeSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -11,7 +23,10 @@ import { join } from "node:path";
  */
 
 export const MEMORY_INDEX = "MEMORY.md";
-// The index is part of every system prompt; past these limits only its beginning is loaded
+// Deleted memories are kept here for a while, as <YYYY-MM-DD>-<file>: an unattended merge can be wrong
+export const MEMORY_TRASH = ".trash";
+export const TRASH_KEEP_DAYS = 30;
+// The index is part of every system prompt; past these limits only its newest part is loaded
 export const MAX_INDEX_LINES = 200;
 export const MAX_INDEX_BYTES = 25_000;
 // Total body bytes of memory files inlined directly into a store snapshot so the agent does not have to open each file
@@ -120,23 +135,39 @@ export function redactSecrets(text: string): { text: string; found: number } {
   return { text: out, found };
 }
 
-/** Cuts an index to the prompt limits: whole lines first, then bytes at the last line break, with a warning. */
+/**
+ * Cuts an index to the prompt limits: whole lines first, then bytes at a line break, with a warning. New memories
+ * are added at the end, so the end is what is kept, below whatever stands above the first entry (a heading, a
+ * standing note).
+ */
 export function truncateIndex(raw: string): MemoryIndex {
   const trimmed = raw.trim();
   const allLines = trimmed ? trimmed.split("\n") : [];
   const bytes = Buffer.byteLength(trimmed, "utf-8");
-  let text = allLines.slice(0, MAX_INDEX_LINES).join("\n");
-  let truncated = allLines.length > MAX_INDEX_LINES;
-  if (Buffer.byteLength(text, "utf-8") > MAX_INDEX_BYTES) {
-    const cut = Buffer.from(text, "utf-8").subarray(0, MAX_INDEX_BYTES).toString("utf-8");
-    const lastBreak = cut.lastIndexOf("\n");
-    text = lastBreak > 0 ? cut.slice(0, lastBreak) : cut;
+  const firstEntry = allLines.findIndex((line) => /^\s*[-*]\s*\[/.test(line));
+  // A long text without entries is no head to keep
+  const head = firstEntry > 0 && firstEntry <= 20 ? allLines.slice(0, firstEntry) : [];
+  const headText = head.length > 0 ? `${head.join("\n")}\n` : "";
+  const entries = allLines.slice(head.length);
+  const room = Math.max(1, MAX_INDEX_LINES - head.length);
+  let tail = entries.slice(-room).join("\n");
+  let truncated = entries.length > room;
+  const tailBytes = Math.max(1024, MAX_INDEX_BYTES - Buffer.byteLength(headText, "utf-8"));
+  if (Buffer.byteLength(tail, "utf-8") > tailBytes) {
+    const whole = Buffer.from(tail, "utf-8");
+    const cut = whole.subarray(whole.length - tailBytes).toString("utf-8");
+    const firstBreak = cut.indexOf("\n");
+    tail = firstBreak >= 0 ? cut.slice(firstBreak + 1) : cut;
     truncated = true;
   }
+  let text = truncated ? headText + tail : trimmed;
   if (truncated) {
+    const left = allLines.length - text.split("\n").length;
     text +=
       `\n\n> WARNING: ${MEMORY_INDEX} is ${allLines.length} lines / ${bytes} bytes (limit: ${MAX_INDEX_LINES} lines, ` +
-      `${MAX_INDEX_BYTES} bytes). Only part of it was loaded. Keep index entries to one short line each and move detail into topic files.`;
+      `${MAX_INDEX_BYTES} bytes). Only its newest part was loaded` +
+      (left > 0 ? `: the ${left} oldest lines were left out` : "") +
+      ". Keep index entries to one short line each and move detail into topic files.";
   }
   return { text, truncated, lines: allLines.length, bytes };
 }
@@ -202,8 +233,12 @@ export function readMemoryFile(dir: string, file: string): string | null {
   return content === null ? null : redactSecrets(content).text;
 }
 
-/** Deletes a memory file and the index lines that link to it. False if there was no such file. */
-export function deleteMemoryFile(dir: string, file: string): boolean {
+/**
+ * Deletes a memory file and the index lines that link to it. False if there was no such file. With `keep` the file
+ * goes to the store's trash, from where it can be put back by hand; that is for tidying up, not for something that
+ * was deleted because it must be gone.
+ */
+export function deleteMemoryFile(dir: string, file: string, now = Date.now(), keep = true): boolean {
   if (!isMemoryFileName(file)) return false;
   const path = join(dir, file);
   try {
@@ -211,7 +246,10 @@ export function deleteMemoryFile(dir: string, file: string): boolean {
   } catch {
     return false;
   }
-  rmSync(path, { force: true });
+  if (keep) moveToTrash(dir, file, now);
+  else rmSync(path, { force: true });
+  // Here too, so that the trash empties in stores no review ever runs for
+  pruneMemoryTrash(dir, now);
   const indexPath = join(dir, MEMORY_INDEX);
   const index = readRegularFile(indexPath);
   if (index !== null) {
@@ -220,6 +258,96 @@ export function deleteMemoryFile(dir: string, file: string): boolean {
     writeFileSync(indexPath, kept.join("\n"));
   }
   return true;
+}
+
+function moveToTrash(dir: string, file: string, now: number): void {
+  const path = join(dir, file);
+  const trash = join(dir, MEMORY_TRASH);
+  try {
+    mkdirSync(trash, { recursive: true });
+    // A link here would move the file out of the store
+    if (!lstatSync(trash).isDirectory()) throw new Error("not a directory");
+    const day = new Date(now).toISOString().slice(0, 10);
+    // An earlier version deleted the same day is kept too
+    let kept = join(trash, `${day}-${file}`);
+    for (let n = 2; existsSync(kept); n++) kept = join(trash, `${day}-${n}-${file}`);
+    renameSync(path, kept);
+  } catch {
+    rmSync(path, { force: true });
+  }
+}
+
+/** Removes what has been in a store's trash for longer than `keepDays`; returns the names removed. */
+export function pruneMemoryTrash(dir: string, now = Date.now(), keepDays = TRASH_KEEP_DAYS): string[] {
+  const trash = join(dir, MEMORY_TRASH);
+  const cutoff = new Date(now - keepDays * 86_400_000).toISOString().slice(0, 10);
+  const removed: string[] = [];
+  let names: string[];
+  try {
+    if (!lstatSync(trash).isDirectory()) return removed;
+    names = readdirSync(trash);
+  } catch {
+    return removed;
+  }
+  for (const name of names) {
+    const day = /^(\d{4}-\d{2}-\d{2})-/.exec(name)?.[1];
+    if (!day || day >= cutoff) continue;
+    try {
+      rmSync(join(trash, name), { force: true });
+      removed.push(name);
+    } catch {
+      // Tried again on the next run
+    }
+  }
+  return removed;
+}
+
+/** The index line of a memory, in the format the agents write. */
+export function indexLineFor(file: string, name?: string, description?: string): string {
+  return `- [${name || file.replace(/\.md$/, "")}](${file}) — ${description ?? ""}`.trimEnd();
+}
+
+/**
+ * Makes the index agree with the files: drops lines that link to a memory which is no longer there and adds a line
+ * for each memory that has none. Other lines stay as they are.
+ */
+export function repairIndex(dir: string): { dropped: string[]; added: string[] } {
+  const result = { dropped: [] as string[], added: [] as string[] };
+  const indexPath = join(dir, MEMORY_INDEX);
+  const index = readRegularFile(indexPath);
+  // No index yet is fine; one that is not a plain file is not ours to write
+  if (index === null && lstatSync(indexPath, { throwIfNoEntry: false })) return result;
+  const files = listMemoryFiles(dir);
+  const present = new Set(files.map((f) => f.file.toLowerCase()));
+  const linked = new Set<string>();
+  const indexText = (index ?? "").toLowerCase();
+  const lines = (index ?? "").split("\n").filter((line) => {
+    // Only a line that is one entry and nothing else is ours to drop: "- [name](file.md) — description". A link
+    // in running text, or to a file that is no memory (a guide, a linked file), is the writer's business.
+    const entry = /^\s*[-*]\s*\[[^\]]*\]\((?:\.\/)?([^)\s]+)\)/.exec(line);
+    const target = entry && isMemoryFileName(entry[1]) ? entry[1] : undefined;
+    if (target && !present.has(target.toLowerCase()) && !lstatSync(join(dir, target), { throwIfNoEntry: false })) {
+      result.dropped.push(target);
+      return false;
+    }
+    if (target) linked.add(target.toLowerCase());
+    return true;
+  });
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") lines.pop();
+  // Oldest first: the newest memory ends up last, where a new one would have been written
+  for (const f of files.reverse()) {
+    // Mentioned in any form (an absolute path, a titled link, [[name]]) counts as indexed; a file without a name
+    // in its frontmatter is not a memory an agent wrote
+    const stem = f.file.replace(/\.md$/, "").toLowerCase();
+    if (linked.has(f.file.toLowerCase()) || indexText.includes(f.file.toLowerCase()) || indexText.includes(`[[${stem}]]`) || !f.name) continue;
+    lines.push(indexLineFor(f.file, f.name, f.description));
+    result.added.push(f.file);
+  }
+  if (result.dropped.length > 0 || result.added.length > 0) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(indexPath, lines.length > 0 ? `${lines.join("\n")}\n` : "", "utf-8");
+  }
+  return result;
 }
 
 /** Creates both stores' directories, so the prompt can tell the agent to write there without checking. */

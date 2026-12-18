@@ -67,6 +67,27 @@ export function buildGrokSpawnArgs(config: GrokSpawnConfig): GrokSpawnCommand {
   return { cmd: config.binary, args };
 }
 
+/**
+ * Whether the system prompt can travel as the --rules argument. Windows caps the whole command line at 32,767
+ * characters (quotes and backslashes are escaped on the way, which adds to it) and Linux one argument at 131,072
+ * bytes; past that the process cannot be started at all.
+ */
+export function grokRulesFitArgv(rules: string, platform: string = process.platform): boolean {
+  if (platform === "win32") return rules.length + (rules.match(/["\\]/g)?.length ?? 0) <= 28_000;
+  return Buffer.byteLength(rules, "utf8") <= 120_000;
+}
+
+/** A first prompt that carries the system prompt itself, for when it is too large for --rules. */
+export function grokPromptWithRules(rules: string, prompt: string): string {
+  return [
+    "[PocketAgent system instructions. They apply to this whole conversation, like your system prompt. The user's message comes after the end marker.]",
+    rules,
+    "[End of PocketAgent system instructions]",
+    "",
+    prompt,
+  ].join("\n");
+}
+
 export function parseGrokJsonLine(line: string): GrokJsonEvent | null {
   const trimmed = line.trim();
   if (!trimmed) return null;

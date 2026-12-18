@@ -1,4 +1,4 @@
-import { mkdirSync, appendFileSync, readFileSync, existsSync } from "node:fs";
+import { mkdirSync, appendFileSync, openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { join } from "node:path";
 
 export interface StoredMessage {
@@ -32,6 +32,39 @@ export interface MessageQueryOptions {
 }
 
 const DEDUP_WINDOW = 500;
+const TAIL_CHUNK_BYTES = 64 * 1024;
+
+/**
+ * The last `count` lines of a file, read from its end: a busy group's file grows without bound, and every turn
+ * needs only its latest lines. Empty if there is no such file.
+ */
+function lastLines(path: string, count: number): string[] {
+  let fd: number;
+  try {
+    fd = openSync(path, "r");
+  } catch {
+    return [];
+  }
+  try {
+    const chunks: Buffer[] = [];
+    let start = fstatSync(fd).size;
+    // One line break more than lines wanted: the one before the first of them shows that it is whole
+    for (let breaks = 0; start > 0 && breaks <= count; ) {
+      const size = Math.min(TAIL_CHUNK_BYTES, start);
+      const chunk = Buffer.alloc(size);
+      start -= size;
+      const read = readSync(fd, chunk, 0, size, start);
+      for (let i = 0; i < read; i++) if (chunk[i] === 0x0a) breaks++;
+      chunks.unshift(chunk.subarray(0, read));
+    }
+    // Decoded as a whole: a chunk may begin in the middle of a character, a line break never lies inside one
+    let tail = Buffer.concat(chunks);
+    if (start > 0) tail = tail.subarray(tail.indexOf(0x0a) + 1);
+    return tail.toString("utf-8").split("\n").filter(Boolean).slice(-count);
+  } finally {
+    closeSync(fd);
+  }
+}
 
 export class MessageStore {
   private dir: string;
@@ -74,12 +107,10 @@ export class MessageStore {
    * topic): the other topics of a busy group must not push a topic's own messages out of the window.
    */
   getRecent(chatId: string, limit = 50, topic?: { threadId: string | undefined }): StoredMessage[] {
-    const filePath = this.pathFor(chatId);
-    if (!existsSync(filePath)) return [];
-    const lines = readFileSync(filePath, "utf-8").trim().split("\n").filter(Boolean);
     // Edits and deletions take lines too; read past them so `limit` messages remain
+    const lines = lastLines(this.pathFor(chatId), limit * (topic ? 20 : 2));
     const messages = new Map<string, StoredMessage>();
-    for (const line of lines.slice(-limit * (topic ? 20 : 2))) {
+    for (const line of lines) {
       let entry: StoredMessage | MessageChange;
       try {
         entry = JSON.parse(line);

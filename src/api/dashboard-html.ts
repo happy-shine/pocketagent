@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { dashboardClient } from "./dashboard/client.js";
-import { describeCron, escapeHtml, mdInline, renderMarkdown, renderRich, renderTgHtml, splitReply } from "./dashboard/lib.js";
+import { describeCron, escapeHtml, mdInline, mergeList, rebaseConfig, renderMarkdown, renderRich, renderTgHtml, splitReply } from "./dashboard/lib.js";
 import { DASHBOARD_CSS } from "./dashboard/styles.js";
 
 const ICONS: Record<string, string> = {
@@ -80,7 +80,7 @@ export function getDashboardHtml(): string {
     "</defs></svg>";
   // esbuild-based loaders (tsx, vitest) wrap functions in a __name() helper that is not in the page
   const script = ["var __name = function (fn) { return fn; };"]
-    .concat([escapeHtml, mdInline, renderMarkdown, renderTgHtml, renderRich, splitReply, describeCron].map((fn) => fn.toString()))
+    .concat([escapeHtml, mdInline, renderMarkdown, renderTgHtml, renderRich, mergeList, rebaseConfig, splitReply, describeCron].map((fn) => fn.toString()))
     .concat(`(${dashboardClient.toString()})();`)
     .join("\n")
     // A literal closing script tag inside the code would end the element early

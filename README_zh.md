@@ -106,7 +106,7 @@ npm link        # 注册全局 `pa` 与 `pocketagent` 命令
 pa doctor
 ```
 
-自动检测 Node.js 版本并探测本机已安装的 CLI 引擎。
+检查 Node.js 版本（需要 22 及以上）、配置文件、本机已安装的 CLI 引擎、bot token 和端口，有问题会逐条列出。
 
 ### 4. 配置文件
 
@@ -170,9 +170,11 @@ pa pairing approve K7M2XQ9A
 | :--- | :--- |
 | `/engine` | 弹出交互菜单，在 Claude / Codex / Agy / Grok 之间切换，保留上下文 |
 | `/model` | 探测并切换当前引擎支持的最新模型 |
-| `/effort` | 调整思考/推理强度级别（`low` / `medium` / `high` / `max`） |
+| `/effort` | 调整思考/推理强度级别（可选级别随引擎和模型而定，如 `low` / `medium` / `high` / `max`） |
 | `/status` | 查看当前会话状态、活跃引擎、工作区物理路径与轮数统计 |
-| `/new` | 新开一个干净独立的会话工作区 |
+| `/new [引擎\|标题]` | 新开一个干净独立的会话工作区；可顺带指定引擎（`/new codex`）或标题 |
+| `/title [标题]` | 查看或修改当前会话的标题 |
+| `/queue <消息>` | agent 工作时发的这条消息不插入当前任务，排到它后面执行 |
 | `/sessions` | 弹出列表，快速切换或查看历史会话 |
 | `/btw <问题>` | 侧边栏快问快答，独立执行且不打断当前正在运行的任务 |
 | `/stop` | 立即中断当前正在运行的 CLI 轮次 |
@@ -221,7 +223,7 @@ pa pairing approve K7M2XQ9A
 
 除了最终回复，agent 在一轮对话中还可以通过本地 API（`POST /api/send-message`）自己往聊天里发消息：长步骤前先打个招呼、分别回答几个问题，或者回复某一条具体的消息。
 
-- **绑定到所在聊天**：CLI 的调用会带上自己的会话（`X-PocketAgent-Session: $POCKETAGENT_SESSION_ID`），网关只会发到该会话所属的 bot 和聊天；指定其他聊天或 bot 会被 403 拒绝。不带这个 header 的调用（定时脚本、你自己的工具）照旧按 `bot_id` 和 `chat_id` 发送，并记录一条警告日志。
+- **绑定到所在聊天**：CLI 的调用会带上自己的会话（`X-PocketAgent-Session: $POCKETAGENT_SESSION_ID`），网关只会发到该会话所属的 bot 和聊天；指定其他聊天或 bot 会被 403 拒绝。不带这个 header 的调用（你自己的脚本、控制台）按 `bot_id` 和 `chat_id` 发送；带了却对不上任何进行中会话的调用（会话已结束后残留的进程）会被 403 拒绝。发文件（`/api/send-file`）同样受下面的防刷屏限制；平台拒收时返回 502 并附上原因。
 - **回复指定消息**：`reply_to`（消息 id）用于回复某条消息；agent 能在触发本轮的消息和中途转入的每条消息上看到 `[message_id: ...]`。原消息已删除时仍会正常发出。响应里会返回已发出的 `message_ids`。
 - **静默结束**：任何聊天轮次中，最终回复恰好是 `[SILENT]`（或最后一行是 `[SILENT]`）时不再推送任何内容，agent 可以全部通过自己发的消息来表达。
 - **中间文本**：agent 在调用工具前写下的文字（如“先建 worktree。”）会立即作为单独一条消息发出，并回复你的消息，而不是等整轮结束再一起发。3 秒内到达的多段会合并成一条，进度消息会移到它们下方。最终回复只包含最后一次工具调用之后的文字；不调用工具的轮次与以前一样。若想让某个 bot 把所有文字都留到最终回复，在该 bot 上设置 `interimText: final`。两种模式下，不同的文字段之间都以空行分隔。
@@ -243,12 +245,18 @@ pa pairing approve K7M2XQ9A
 | 命令 | 描述 |
 | :--- | :--- |
 | `pa start [-f]` | 启动 PocketAgent 守护进程（加 `-f` 为前台调试模式） |
-| `pa status` | 查看守护进程运行状态、PID 及端口占用 |
+| `pa status` | 查看守护进程运行状态、PID，以及每个 bot 是否已连上 |
 | `pa restart` | 重启守护进程并加载最新构建 |
 | `pa stop` | 停止守护进程 |
-| `pa doctor` | 检查系统运行环境与本地 CLI 安装状态 |
-| `pa pairing list` | 查看所有待审批的配对授权请求 |
+| `pa doctor` | 检查 Node 版本、配置文件、各引擎 CLI、bot token 与端口，并给出结论 |
+| `pa dashboard` | 在浏览器中打开 Web 控制台 |
+| `pa skills [list\|sync\|new <名称>]` | 查看、同步或新建跨引擎共用的自定义技能 |
+| `pa pairing list` | 查看所有待审批的配对授权请求（含发起的聊天与剩余有效时间；`-b <bot>` 只看某个 bot） |
 | `pa pairing approve <code>` | 批准客户端发起的配对码 |
+
+以上命令都可加 `-c <路径>` 指定配置文件；环境变量 `POCKETAGENT_HOME` 可改变默认配置文件所在目录（默认 `~/.pocketagent`）。`pa start` 和 `pa status` 会提示配置里写错的键名、没有 token 的 bot、未设置的 `${环境变量}`。
+
+Web 控制台保存配置时只改动你修改的项，注释和 `${VAR}` 引用会保留；保存前的文件留在 `config.yaml.bak`。bot 的人设写在 `~/.pocketagent/agents/<bot id>/SOUL.md`，可在控制台编辑。
 
 ---
 

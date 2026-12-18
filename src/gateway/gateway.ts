@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, realpathSync, statSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
+import { existsSync, mkdirSync, watch, type FSWatcher, readdirSync, realpathSync, statSync, lstatSync, readFileSync, rmSync, openSync, readSync, closeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, relative, sep } from "node:path";
 import type { Logger } from "pino";
 import { syncSourceSnapshot } from "../source/snapshot.js";
@@ -6,7 +6,7 @@ import { ApiServer, type ApiSessionBinding, type CronApiResult, type JobApiResul
 import { DEFAULT_SEND_LIMITS } from "../api/send-limiter.js";
 import { BotInstance } from "../bot/bot-instance.js";
 import { setMessageStore } from "../channels/telegram/handlers.js";
-import { parseConfig, resolveBots, resolveDataDir, saveConfig, syncPairingToConfig } from "../config/loader.js";
+import { configWarnings, parseConfig, resolveBots, resolveDataDir, saveConfig, syncPairingToConfig } from "../config/loader.js";
 import type { GatewayConfig, ResolvedBotConfig } from "../config/types.js";
 import type { EngineType } from "../config/schema.js";
 import { EngineManager } from "../engines/manager.js";
@@ -21,7 +21,7 @@ import { JobManager } from "../jobs/manager.js";
 import { JobStore } from "../jobs/store.js";
 import { jobDuration } from "../jobs/format.js";
 import { isEphemeralSessionId, isJobActive, type BackgroundJob } from "../jobs/types.js";
-import { answerSteerHook, SteerMailbox } from "../steer/steer.js";
+import { answerSteerHook, SteerMailbox, type SteerCaller } from "../steer/steer.js";
 import type { PeerBot } from "../engines/types.js";
 
 export interface SessionSummary {
@@ -78,7 +78,20 @@ function isBelow(root: string, target: string): boolean {
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function getDirectoryStats(dirPath: string, maxFiles = 1000): { fileCount: number; sizeBytes: number; latestMtime: number } {
+interface DirectoryStats {
+  fileCount: number;
+  sizeBytes: number;
+  latestMtime: number;
+}
+
+// The dashboard asks for every workspace's size every few seconds, and walking them blocks the gateway meanwhile
+const STATS_TTL_MS = 30_000;
+const statsCache = new Map<string, { at: number; stats: DirectoryStats }>();
+
+function getDirectoryStats(dirPath: string, maxFiles = 1000): DirectoryStats {
+  const cached = statsCache.get(dirPath);
+  if (cached && Date.now() - cached.at < STATS_TTL_MS) return cached.stats;
+
   let fileCount = 0;
   let sizeBytes = 0;
   let latestMtime = 0;
@@ -97,7 +110,8 @@ function getDirectoryStats(dirPath: string, maxFiles = 1000): { fileCount: numbe
         if (entry.startsWith(".")) continue;
         const full = join(current, entry);
         try {
-          const st = statSync(full);
+          // Links are not followed: one that points back up its own tree would be walked without end
+          const st = lstatSync(full);
           if (st.mtimeMs > latestMtime) latestMtime = st.mtimeMs;
           if (st.isDirectory()) {
             queue.push(full);
@@ -111,7 +125,10 @@ function getDirectoryStats(dirPath: string, maxFiles = 1000): { fileCount: numbe
     }
   } catch {}
 
-  return { fileCount, sizeBytes, latestMtime };
+  const stats = { fileCount, sizeBytes, latestMtime };
+  if (statsCache.size > 2000) statsCache.clear();
+  statsCache.set(dirPath, { at: Date.now(), stats });
+  return stats;
 }
 
 export class Gateway {
@@ -144,6 +161,9 @@ export class Gateway {
     this.log = log;
     this.dataDir = resolveDataDir(config);
     this.configPath = configPath ?? join(this.dataDir, "config.yaml");
+    // Read here rather than when the watcher starts, after the bots have connected: an edit made in between would
+    // be taken for the text the running config came from and never be applied
+    this.loadedConfigText = this.readConfigText();
 
     this.messageStore = new MessageStore(this.dataDir);
     setMessageStore(this.messageStore);
@@ -169,10 +189,17 @@ export class Gateway {
         if (!bot) {
           return { status: "error", error: "Bot not found", pauseReason: "The bot is no longer configured" };
         }
+        // Nothing the task did wrong: a run whose result has nowhere to go does not count towards pausing it
+        if (!this.connectedBots.has(bot)) {
+          return { status: "error", error: "Bot is not connected", transient: true, notRun: true };
+        }
         return bot.runScheduledTask(job, run);
       },
       notify: async (job, text) => {
-        await this.bots.get(job.botId)?.notifyChat(job.chatId, job.channelType, text, job.threadId);
+        const bot = this.bots.get(job.botId);
+        // Thrown, so that the scheduler keeps the notice and tries again later
+        if (!bot || !this.connectedBots.has(bot)) throw new Error("Bot is not connected");
+        await bot.notifyChat(job.chatId, job.channelType, text, job.threadId);
       },
     });
 
@@ -201,6 +228,19 @@ export class Gateway {
   }
 
   private createBot(botConfig: ResolvedBotConfig, gatewayConfig: GatewayConfig): BotInstance {
+    const bot = this.newBot(botConfig, gatewayConfig);
+    // Discord ends some connections for good (a reset token, a switched-off intent). The bot would stay "running"
+    // and deaf until someone restarted the gateway, so it is started anew like one that never connected.
+    bot.onConnectionLost = (reason) => {
+      if (this.stopping || this.bots.get(bot.botId) !== bot || this.botRetryTimers.has(bot.botId)) return;
+      this.log.error({ bot: bot.name, botId: bot.botId, reason }, "Bot lost its connection; starting it again in the background");
+      this.connectedBots.delete(bot);
+      this.scheduleBotRetry(bot, 1, 30_000);
+    };
+    return bot;
+  }
+
+  private newBot(botConfig: ResolvedBotConfig, gatewayConfig: GatewayConfig): BotInstance {
     return new BotInstance({
       botConfig,
       gatewayConfig,
@@ -237,6 +277,8 @@ export class Gateway {
   }
 
   private scheduleBotRetry(failed: BotInstance, attempt: number, delayMs: number): void {
+    // Replaced by a config reload while it was failing to start: the retry belongs to its successor now
+    if (this.bots.get(failed.botId) !== failed) return;
     this.cancelBotRetry(failed.botId);
     const timer = setTimeout(() => {
       this.botRetryTimers.delete(failed.botId);
@@ -303,14 +345,17 @@ export class Gateway {
       messageStore: this.messageStore,
       configPath: this.configPath,
       getConfig: () => this.config,
-      onSaveConfig: async (newConfigOrYaml) => {
-        const saved = saveConfig(this.configPath, newConfigOrYaml);
+      onSaveConfig: async (newConfigOrYaml, opts) => {
+        const saved = saveConfig(this.configPath, newConfigOrYaml, opts);
         if (!saved.ok) {
-          return { ok: false, changes: [], error: saved.error };
+          return { ok: false, changes: [], error: saved.error, conflict: saved.conflict, code: saved.code };
         }
         const reloadRes = await this.reloadConfig(saved.config);
-        return { ok: reloadRes.ok, changes: reloadRes.changes, error: reloadRes.ok ? undefined : reloadRes.changes.join("; ") };
+        if (reloadRes.ok) return { ok: true, changes: reloadRes.changes };
+        // The file is written either way; say so, or the page shows "save failed" for a config that is on disk
+        return { ok: false, changes: reloadRes.changes, code: "not_applied", error: `Saved to config.yaml, but it could not be applied: ${reloadRes.changes.join("; ")}` };
       },
+      canManageBot: (sessionId) => this.canManageBot(sessionId),
       onReloadConfig: () => this.reloadConfig(),
       getBotsInfo: () => this.getBotsInfo(),
       getEngineManager: () => this.engineManager,
@@ -361,15 +406,30 @@ export class Gateway {
     // Notify bots of peers
     this.syncPeerBots();
 
-    for (const bot of Array.from(this.bots.values())) {
-      await this.startBot(bot);
-    }
+    // All at once: one bot whose platform is unreachable takes minutes to give up, and the others, the scheduler
+    // and the config watcher should not wait behind it
+    this.startConfigWatcher();
+    await Promise.all(Array.from(this.bots.values()).map((bot) => this.startBot(bot)));
     this.syncPeerBots();
 
     this.scheduler.start();
     this.jobManager.start();
-    this.startConfigWatcher();
     this.log.info("PocketAgent Gateway running successfully");
+  }
+
+  /**
+   * Whether the sender of the turn running in a CLI's session may change what holds for the whole bot (its
+   * SOUL.md): only someone on the bot's own allow-list, not whoever may talk to it in some group.
+   */
+  private canManageBot(sessionId: string): boolean | undefined {
+    for (const bot of this.bots.values()) {
+      const bound = bot.resolveApiSession(sessionId);
+      if (!bound) continue;
+      const turn = bot.getTurnSender(bound.chatId, sessionId);
+      if (!turn || turn.sessionId !== sessionId || !turn.senderId) return undefined;
+      return bot.getAllowFrom().includes(turn.senderId);
+    }
+    return undefined;
   }
 
   /** The bot and chat of a CLI session that calls the API, so its messages cannot go anywhere else. */
@@ -384,14 +444,24 @@ export class Gateway {
   /** Hands the messages waiting for a session to its running turn, through the hook that asked. */
   private answerSteerHook(engine: string, event: string, sessionId: string, payload: Record<string, unknown>): Record<string, unknown> {
     let agyConversationId: string | undefined;
+    // Who the waiting messages are for: the engine and conversation of the turn that runs in the session. A hook
+    // of another program that merely inherited the session's id (a `grok` started from Claude's shell, the old
+    // Antigravity conversation writing its handover note) is answered with nothing.
+    let expected: SteerCaller | undefined;
     for (const bot of this.bots.values()) {
       const session = bot.getSessionManager().findSession(sessionId);
       if (session) {
         agyConversationId = session.agySessionId;
+        const turn = bot.getTurnSender(session.chatId, sessionId);
+        expected = {
+          engine: turn?.engine ?? session.activeEngine,
+          agyConversationId: session.agySessionId ?? null,
+          grokSessionId: session.grokSessionId,
+        };
         break;
       }
     }
-    const { output, delivered } = answerSteerHook(this.steerMailbox, engine, event, sessionId, payload, agyConversationId);
+    const { output, delivered } = answerSteerHook(this.steerMailbox, engine, event, sessionId, payload, agyConversationId, expected);
     if (delivered.length > 0) {
       this.log.info({ sessionId, engine, event, count: delivered.length }, "Relayed chat messages into the running turn");
     }
@@ -438,7 +508,25 @@ export class Gateway {
       const freshConfig = newConfig ?? parseConfig(text!);
       // Throws on an unusable bot list, before anything is changed
       const newBotConfigs = resolveBots(freshConfig);
+      // A typo in the file (`bot:` for `bots:`) reads as a valid config without bots. A save from the dashboard
+      // that removes them all was confirmed there; an edited file is not taken at its word.
+      if (!newConfig && newBotConfigs.length === 0 && this.bots.size > 0) {
+        throw new Error(`${this.configPath} defines no bots; keeping the ${this.bots.size} running. Restart the gateway if that is what you want.`);
+      }
       const changes: string[] = [];
+      for (const warning of text ? configWarnings(text) : []) {
+        this.log.warn(warning);
+        changes.push(`Warning: ${warning}`);
+      }
+      // Read once when the gateway starts
+      const fixed: Array<[string, unknown, unknown]> = [
+        ["gateway.port", this.config.gateway.port, freshConfig.gateway.port],
+        ["gateway.dataDir", this.config.gateway.dataDir, freshConfig.gateway.dataDir],
+        ["gateway.logFormat", this.config.gateway.logFormat, freshConfig.gateway.logFormat],
+      ];
+      for (const [name, before, after] of fixed) {
+        if (before !== after) changes.push(`${name} changed: restart the gateway (pa restart) for it to take effect`);
+      }
 
       // Check default engine
       const oldEngine = this.config.defaultEngine ?? this.config.engine ?? this.config.engines.default ?? "claude";
@@ -531,7 +619,8 @@ export class Gateway {
       channel: bot.config.channel,
       botId: bot.botId,
       username: bot.getUsername(),
-      status: this.connectedBots.has(bot) ? ("online" as const) : ("error" as const),
+      // A bot without a token has nothing to connect with, however cleanly it "started"
+      status: this.connectedBots.has(bot) && bot.getChannel() ? ("online" as const) : ("error" as const),
       engine: bot.config.engine,
       model: bot.config.model,
       effort: bot.config.effort,
@@ -560,7 +649,14 @@ export class Gateway {
       if (res) {
         // Apply the new entry now rather than when the file watcher notices it: until then /api/config still
         // returns the old allow-list, and a dashboard save built on that copy would take the user out again
-        if (syncPairingToConfig(this.configPath, bot.name, res.senderId, res.chatId)) await this.reloadConfig();
+        if (syncPairingToConfig(this.configPath, bot.name, res.senderId, res.groupId)) await this.reloadConfig();
+        // The person has been waiting since they sent the code; without this they find out by trying again
+        if (res.chatId && this.connectedBots.has(bot)) {
+          const text = res.groupId ? "✅ Approved: I can be used in this chat now." : "✅ Approved: you can talk to me now. Send /help to see what I can do.";
+          void bot.notifyChat(res.chatId, res.channelType, text).catch((err) => {
+            this.log.debug({ bot: bot.name, error: err instanceof Error ? err.message : String(err) }, "Could not tell the chat that its pairing was approved");
+          });
+        }
         return { ok: true, senderId: res.senderId, botName: bot.name };
       }
     }
@@ -575,7 +671,7 @@ export class Gateway {
       for (const chat of chats) {
         const safeChatId = parseConversationId(chat.chatId).chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
         for (const s of chat.sessions) {
-          const wsPath = join(this.dataDir, "workspaces", bot.botId, `${safeChatId}_${s.sessionId}`);
+          const wsPath = join(this.dataDir, "workspaces", bot.botId, `${safeChatId}_${s.workspaceId ?? s.sessionId}`);
           const wsExists = existsSync(wsPath);
           let wsFileCount = 0;
           let wsSizeBytes = 0;
@@ -665,11 +761,10 @@ export class Gateway {
     if (bot.isSessionBusy(sessionId)) {
       return { ok: false, error: "This session is working on a message right now; stop it first" };
     }
-    const engine = sm.findSession(sessionId)?.activeEngine;
     const ok = sm.deleteSession(chatId, sessionId);
     if (!ok) return { ok: false, error: "Session not found" };
-    // An idle engine process may still be waiting in the session's workspace
-    if (engine) this.engineManager.release(sessionId, engine);
+    // An idle process of any engine the session ever used may still be waiting in its workspace
+    this.engineManager.releaseAll(sessionId);
 
     if (deleteWorkspace) {
       const safeChatId = parseConversationId(chatId).chatId.replace(/[^a-zA-Z0-9_-]/g, "_");
@@ -879,12 +974,33 @@ export class Gateway {
    */
   private resolveCronCaller(botId: string, chatId: string, isGroup: boolean, callerSessionId?: string): { createdBy?: CronCreator; error?: string } {
     const bot = this.bots.get(botId);
-    const sender = bot?.getTurnSender(chatId, callerSessionId);
-    if (!bot || !sender) return { createdBy: { via: "api" } };
-    if (!bot.canManageCron(sender.senderId, chatId, isGroup)) {
-      return { error: `${sender.senderName} is not allowed to manage scheduled tasks in this chat` };
+    if (!bot) return { createdBy: { via: "api" } };
+    const allowed = (sender: { senderId: string; senderName: string }): { createdBy?: CronCreator; error?: string } =>
+      bot.canManageCron(sender.senderId, chatId, isGroup)
+        ? { createdBy: { senderId: sender.senderId, senderName: sender.senderName, via: "agent" } }
+        : { error: `${sender.senderName} is not allowed to manage scheduled tasks in this chat` };
+
+    // No session: the dashboard, or a script of the user's. A CLI that left its session out is taken for whoever
+    // has a turn running in the chat.
+    if (!callerSessionId) {
+      const sender = bot.getTurnSender(chatId);
+      return sender ? allowed(sender) : { createdBy: { via: "api" } };
     }
-    return { createdBy: { senderId: sender.senderId, senderName: sender.senderName, via: "agent" } };
+
+    const origin = this.resolveApiSession(callerSessionId);
+    if (!origin) return { error: "Unknown session: the run this X-PocketAgent-Session belongs to has ended" };
+    const sender = this.bots.get(origin.botId)?.getTurnSender(origin.chatId, callerSessionId);
+    if (sender) return allowed(sender);
+
+    // A session without a running turn has nobody whose permission could be checked. It keeps to its own chat,
+    // and in a group only a scheduled run may act, in the name of whoever created its task.
+    if (origin.botId !== botId || origin.chatId !== chatId) {
+      return { error: "This session can only manage the scheduled tasks of its own chat" };
+    }
+    const task = this.scheduler.list({ botId }).find((job) => cronSessionId(job.id) === callerSessionId);
+    if (task) return { createdBy: { ...task.createdBy, via: "agent" } };
+    if (isGroup) return { error: "No turn is running in this session, so nobody's permission to manage scheduled tasks can be checked" };
+    return { createdBy: { via: "agent" } };
   }
 
   private withCronJob(id: string, callerSessionId: string | undefined, action: (job: CronJob) => CronApiResult): CronApiResult {
@@ -1037,9 +1153,17 @@ export class Gateway {
       if (bot && turn && turn.senderId !== job.requester.senderId && !bot.canManageCron(turn.senderId, job.chatId, job.isGroup)) {
         return { ok: false, error: `${turn.senderName} is not allowed to stop job #${job.seq}`, status: 403 };
       }
+      // No turn of its own: a process left over from an earlier turn. It may stop the jobs of its own direct chat;
+      // in a group nobody can be asked who it acts for.
+      if (bot && !turn) {
+        const origin = this.resolveApiSession(callerSessionId);
+        if (!origin || origin.botId !== job.botId || origin.chatId !== job.chatId || job.isGroup) {
+          return { ok: false, error: `No turn is running in this session, so it cannot stop job #${job.seq}; stop it with /jobs in the chat`, status: 403 };
+        }
+      }
       by = turn?.senderName || "agent";
     }
-    const res = this.jobManager.cancel(job.id, by);
+    const res = this.jobManager.cancel(job.id, by, callerSessionId ? "agent" : "dashboard");
     return res.ok ? { ok: true, job: this.toJobView(job) } : { ok: false, error: res.error };
   }
 
@@ -1077,14 +1201,28 @@ export class Gateway {
     if (this.configWatcher) {
       this.configWatcher.close();
     }
+    // Started first and awaited last: the caller gives the whole stop a few seconds, and an agent with full
+    // permissions must not be left running because a bot was slow to disconnect
+    const enginesStopped = this.engineManager.shutdown().catch((err) => {
+      this.log.warn({ error: err instanceof Error ? err.message : String(err) }, "Engines did not shut down cleanly");
+    });
     await this.reloadQueue;
-    for (const bot of this.bots.values()) {
-      await this.stopBotQuietly(bot);
-    }
+    // Disconnecting talks to the platform; with the network down that can hang, and one bot must not hold the rest
+    const BOT_STOP_MS = 3000;
+    await Promise.all(Array.from(this.bots.values()).map((bot) => {
+      let timer: NodeJS.Timeout | undefined;
+      const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          this.log.warn({ bot: bot.name }, "Bot did not disconnect in time; going on without it");
+          resolve();
+        }, BOT_STOP_MS);
+      });
+      return Promise.race([this.stopBotQuietly(bot), timeout]).finally(() => clearTimeout(timer));
+    }));
     if (this.apiServer) {
       await this.apiServer.stop();
     }
-    await this.engineManager.shutdown();
+    await enginesStopped;
     this.log.info("PocketAgent Gateway stopped cleanly");
   }
 }

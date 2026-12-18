@@ -30,6 +30,15 @@ function findSplit(text: string, maxLength: number): number {
   return /[\uD800-\uDBFF]/.test(text[maxLength - 1]) ? maxLength - 1 : maxLength;
 }
 
+/** The end of a plain text too long for one message. For a status message, whose end is what is new. */
+export function keepEnd(text: string, maxLength = TELEGRAM_MAX_LENGTH): string {
+  if (text.length <= maxLength) return text;
+  let from = text.length - maxLength + 1;
+  // Not between the two halves of an emoji
+  if (/[\uDC00-\uDFFF]/.test(text[from])) from++;
+  return `…${text.slice(from)}`;
+}
+
 // The tags Telegram knows. Anything else in angle brackets is text, such as <branch> or List<string>.
 const TAG_RE = /<(\/?)(b|strong|i|em|u|ins|s|strike|del|code|pre|a|span|blockquote|tg-spoiler)(\s[^<>]*)?>/gi;
 
@@ -74,6 +83,51 @@ export function stripHtml(text: string): string {
     .replace(/&amp;/g, "&");
 }
 
+/**
+ * Makes tags that overlap nest: "<b>a <i>b</b> c</i>", which "**a _b** c_" comes out as, would have Telegram refuse
+ * the whole message. A tag still open when an outer one closes is closed there and opened again after it.
+ */
+function nestTags(html: string): string {
+  type Tag = { name: string; tag: string };
+  const open: Tag[] = [];
+  // Closed early, to be opened again before whatever comes next
+  let reopen: Tag[] = [];
+  let out = "";
+  let last = 0;
+  const openAgain = () => {
+    out += reopen.map((t) => t.tag).join("");
+    open.push(...reopen);
+    reopen = [];
+  };
+  const textUpTo = (index: number) => {
+    if (index === last) return;
+    openAgain();
+    out += html.slice(last, index);
+  };
+  for (const m of html.matchAll(TAG_RE)) {
+    const name = m[2].toLowerCase();
+    textUpTo(m.index);
+    last = m.index + m[0].length;
+    if (!m[1]) {
+      openAgain();
+      open.push({ name, tag: m[0] });
+      out += m[0];
+    } else if (open.some((t) => t.name === name)) {
+      const inner: Tag[] = [];
+      while (open.at(-1)!.name !== name) inner.unshift(open.pop()!);
+      open.pop();
+      out += inner.map((t) => `</${t.name}>`).reverse().join("") + m[0];
+      reopen = [...inner, ...reopen];
+    } else {
+      // Its tag waits to be opened again, and now need not be; or was never opened, and it is left out
+      const waiting = reopen.map((t) => t.name).lastIndexOf(name);
+      if (waiting >= 0) reopen.splice(waiting, 1);
+    }
+  }
+  textUpTo(html.length);
+  return out + open.map((t) => `</${t.name}>`).reverse().join("");
+}
+
 function escapeHtmlEntities(text: string): string {
   return text
     .replace(/&/g, "&amp;")
@@ -113,16 +167,11 @@ export function markdownToTelegramHtml(text: string): string {
   // Finished pieces of HTML, out of reach of the rules below
   const stash: string[] = [];
   const keep = (html: string) => `\x00${stash.push(html) - 1}\x00`;
-  let hasHtml = false;
 
   // 1. Code
   let s = text.replace(CODE_RE, (_, lang, fenced, preLang, pre, code, inline) => {
     if (inline !== undefined) return keep(`<code>${escapeHtmlEntities(inline)}</code>`);
-    if (code !== undefined) {
-      hasHtml = true;
-      return keep(`<code>${escapeHtmlText(code)}</code>`);
-    }
-    if (pre !== undefined) hasHtml = true;
+    if (code !== undefined) return keep(`<code>${escapeHtmlText(code)}</code>`);
     const body = pre !== undefined ? escapeHtmlText(pre) : escapeHtmlEntities(fenced.trimEnd());
     const language = lang || preLang;
     return keep(language ? `<pre><code class="language-${language}">${body}</code></pre>` : `<pre>${body}</pre>`);
@@ -136,7 +185,6 @@ export function markdownToTelegramHtml(text: string): string {
   }
   s = s.replace(INLINE_TAG_RE, (tag) => {
     if (balance.get(tagName(tag)) !== 0) return tag;
-    hasHtml = true;
     return keep(tag.replace(/&(?!\w+;|#)/g, "&amp;"));
   });
 
@@ -146,8 +194,8 @@ export function markdownToTelegramHtml(text: string): string {
     return `${keep("<blockquote>")}${lines.join("\n")}${keep("</blockquote>")}\n`;
   });
 
-  // 4. Entity escaping; text that is HTML otherwise may have its entities written out
-  s = hasHtml ? escapeHtmlText(s) : escapeHtmlEntities(s);
+  // 4. Entity escaping. Agents are told to write "&lt;" for "<", and do so with or without a tag in the reply.
+  s = escapeHtmlText(s);
 
   // 5. Links: [text](url) -> <a href="url">text</a>
   s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, (_, label, url) =>
@@ -173,5 +221,5 @@ export function markdownToTelegramHtml(text: string): string {
   s = s.replace(/^([ \t]*)[*+-][ \t]+(.+)$/gm, "$1• $2");
 
   // 12. Put the finished pieces back
-  return s.replace(/\x00(\d+)\x00/g, (_, idx) => stash[Number(idx)]);
+  return nestTags(s.replace(/\x00(\d+)\x00/g, (_, idx) => stash[Number(idx)]));
 }

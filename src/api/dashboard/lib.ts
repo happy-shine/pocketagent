@@ -137,24 +137,120 @@ export function renderTgHtml(src: string): string {
     .replace(/&lt;blockquote expandable&gt;/gi, "<blockquote>")
     .replace(/&lt;(tg-spoiler|span class=&quot;tg-spoiler&quot;)&gt;/gi, '<span class="spoiler">')
     .replace(/&lt;\/(tg-spoiler|span)&gt;/gi, "</span>")
-    .replace(/&lt;a href=&quot;(https?:\/\/.*?)&quot;&gt;/gi, '<a href="$1" target="_blank" rel="noopener noreferrer">')
+    // The address may not hold a tag written above, so every "<...>" left in the text is one whole tag
+    .replace(/&lt;a href=&quot;(https?:\/\/[^<>"]*?)&quot;&gt;/gi, '<a href="$1" target="_blank" rel="noopener noreferrer">')
     .replace(/&lt;\/a&gt;/gi, "</a>")
     // Telegram text already carries entities (&lt; &amp; ...); escaping it again would show them literally
     .replace(/&amp;(amp|lt|gt|quot|#\d+);/g, "&$1;");
-  return '<div class="tg">' + h + "</div>";
+  // A tag left open would restyle, or turn into a link, everything after this message on the page.
+  // Close what is still open, and show a closing tag that closes nothing as the text it is.
+  const open: string[] = [];
+  const close = (upTo: number) => {
+    let s = "";
+    while (open.length > upTo) s += "</" + open.pop() + ">";
+    return s;
+  };
+  const balanced = h.replace(/<(\/?)([a-z]+)[^>]*>/g, (tag, slash, name) => {
+    const at = open.lastIndexOf(name);
+    if (slash) return at < 0 ? escapeHtml(tag) : close(at);
+    // A link cannot hold another link
+    const before = name === "a" && at >= 0 ? close(at) : "";
+    open.push(name);
+    return before + tag;
+  });
+  return '<div class="tg">' + balanced + close(0) + "</div>";
 }
 
-/** Assistant replies are Markdown, except on Telegram where they use its HTML subset. */
-export function renderRich(src: string): string {
-  return /<\/?(b|strong|i|em|u|s|code|pre|blockquote|tg-spoiler)>|<a href="https?:/i.test(String(src || "")) ? renderTgHtml(src) : renderMarkdown(src);
+/**
+ * Assistant replies are Markdown, except on Telegram where they use its HTML subset. Only a Telegram chat (or one
+ * whose channel is not known) is checked for that subset: a Markdown reply elsewhere that mentions a tag stays Markdown.
+ */
+export function renderRich(src: string, channel?: string): string {
+  const s = String(src || "");
+  if (channel && channel !== "telegram") return renderMarkdown(s);
+  return /<\/?(b|strong|i|em|u|s|code|pre|blockquote|tg-spoiler)>|<a href="https?:/i.test(s) ? renderTgHtml(s) : renderMarkdown(s);
 }
 
-/** Splits the "[In reply to Name: quoted text]" prefix the channels add to replies. */
-export function splitReply(text: string): { who: string; quote: string; body: string } | null {
+/**
+ * Three-way merge of two lists of plain values: what `mine` added to and removed from `base` is applied to `theirs`.
+ */
+export function mergeList<T>(base: T[], mine: T[], theirs: T[]): T[] {
+  const key = (v: T) => typeof v + ":" + String(v);
+  const had = new Set((base || []).map(key));
+  const kept = new Set((mine || []).map(key));
+  const out = (theirs || []).filter((v) => !had.has(key(v)) || kept.has(key(v)));
+  const seen = new Set(out.map(key));
+  for (const v of mine || []) {
+    if (!had.has(key(v)) && !seen.has(key(v))) {
+      seen.add(key(v));
+      out.push(v);
+    }
+  }
+  return out;
+}
+
+/**
+ * Replays the unsaved edits of a config draft on a newer config: whatever `mine` changed relative to `base` is
+ * applied to `next`, and everything else is taken from `next`. Bots are matched by name; lists of plain values
+ * (allowed users, trigger words, extra arguments) are merged entry by entry, so an entry added on one side does
+ * not remove one added on the other.
+ */
+export function rebaseConfig(base: unknown, mine: unknown, next: unknown): unknown {
+  type Rec = Record<string, unknown>;
+  const isObj = (v: unknown): v is Rec => v !== null && typeof v === "object" && !Array.isArray(v);
+  const blank = (v: unknown) => v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0) || (isObj(v) && Object.keys(v).length === 0);
+  const same = (a: unknown, b: unknown) => JSON.stringify(blank(a) ? null : a) === JSON.stringify(blank(b) ? null : b);
+  const copy = <V>(v: V): V => (v === undefined ? v : JSON.parse(JSON.stringify(v)));
+  const plain = (v: unknown): v is unknown[] => Array.isArray(v) && v.every((x) => x === null || typeof x !== "object");
+  const nameOf = (b: unknown, i: number) => (isObj(b) && b.name ? String(b.name) : "#" + i);
+  const byName = (list: unknown[]) => new Map(list.map((b, i) => [nameOf(b, i), b] as [string, unknown]));
+
+  const merge = (b: unknown, m: unknown, n: unknown, path: string): unknown => {
+    if (same(b, m)) return copy(n);
+    if (same(b, n) || same(m, n)) return copy(m);
+    if (isObj(m) && (isObj(n) || blank(n)) && (isObj(b) || blank(b))) {
+      const bo = isObj(b) ? b : {};
+      const no = isObj(n) ? n : {};
+      const out: Rec = {};
+      for (const k of new Set(Object.keys(no).concat(Object.keys(m), Object.keys(bo)))) {
+        const v = merge(bo[k], m[k], no[k], path ? path + "." + k : k);
+        if (v !== undefined) out[k] = v;
+      }
+      return out;
+    }
+    if (path === "bots" && Array.isArray(m) && Array.isArray(n)) {
+      const bm = byName(Array.isArray(b) ? b : []);
+      const mm = byName(m);
+      const nm = byName(n);
+      const out: unknown[] = [];
+      n.forEach((bot, i) => {
+        const k = nameOf(bot, i);
+        // Not in the draft: removed there if the draft started with it, otherwise added on the other side
+        if (mm.has(k)) out.push(merge(bm.get(k), mm.get(k), bot, "bots." + k));
+        else if (!bm.has(k)) out.push(copy(bot));
+      });
+      m.forEach((bot, i) => {
+        const k = nameOf(bot, i);
+        if (!nm.has(k) && !bm.has(k)) out.push(copy(bot));
+      });
+      return out;
+    }
+    if (plain(m) && plain(n) && (plain(b) || blank(b))) return mergeList(plain(b) ? b : [], copy(m), copy(n));
+    return copy(m);
+  };
+  return merge(base, mine, next, "");
+}
+
+/**
+ * Splits the "[In reply to Name: quoted text]" prefix the channels add to replies. A quote can hold "]" and line
+ * breaks itself; turns recorded since say how long the prefix is, older ones are cut at the first "]" that ends a line.
+ */
+export function splitReply(text: string, prefixLength?: number): { who: string; quote: string; body: string } | null {
   const s = String(text || "");
   const prefix = "[In reply to ";
   if (!s.startsWith(prefix)) return null;
-  let end = s.indexOf("]\n");
+  const known = Number(prefixLength);
+  let end = known > prefix.length + 1 && known <= s.length && s.slice(known - 2, known) === "]\n" ? known - 2 : s.indexOf("]\n");
   if (end < 0) end = s.endsWith("]") ? s.length - 1 : -1;
   if (end < 0) return null;
   const inner = s.slice(prefix.length, end);

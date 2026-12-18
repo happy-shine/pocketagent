@@ -48,7 +48,8 @@ export class CronStore {
         runs.push(JSON.parse(line) as CronRunRecord);
       } catch {}
     }
-    return runs.slice(-limit);
+    // slice(-0) would return everything
+    return limit > 0 ? runs.slice(-limit) : [];
   }
 
   deleteRuns(jobId: string): void {

@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 /**
@@ -29,6 +29,7 @@ export function saveHandoverNote(workspaceDir: string, note: string): boolean {
   return true;
 }
 
+/** `at` is when the note was written. */
 export function readHandoverNote(workspaceDir: string): { text: string; at: number } | undefined {
   const path = join(workspaceDir, ".agents", FILE);
   try {
@@ -37,4 +38,9 @@ export function readHandoverNote(workspaceDir: string): { text: string; at: numb
   } catch {
     return undefined;
   }
+}
+
+/** Removes the note, for a conversation that was replaced without writing one: an older note is not its handover. */
+export function clearHandoverNote(workspaceDir: string): void {
+  rmSync(join(workspaceDir, ".agents", FILE), { force: true });
 }

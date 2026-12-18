@@ -1,4 +1,5 @@
 import type { Bot, Context } from "grammy";
+import type { MessageOrigin } from "grammy/types";
 import type { InboundMessage, MessageHandler, CommandHandler, Attachment } from "../types.js";
 import type { Logger } from "pino";
 import type { MessageStore } from "../../sessions/message-store.js";
@@ -22,6 +23,34 @@ const MEDIA_GROUP_WAIT_MS = 500;
 const MEDIA_GROUP_MAX_WAIT_MS = 5000;
 // Callback data of reply buttons whose label does not fit there (see choiceKeyboard)
 const PICK_PREFIX = "pick";
+// How many answered button messages are remembered, so that a double tap answers once
+const MAX_ANSWERED = 500;
+// What a bare "@bot" in reply to somebody's message asks for
+const REPLY_PROMPT = "Please respond to the message I replied to.";
+
+/** Text with the addresses of its hidden links, which posts forwarded from channels are full of: "label (url)". */
+function withLinks(text: string, entities?: Array<{ type: string; offset: number; length: number; url?: string }>): string {
+  // From the last one on, so that the offsets of those before it still hold
+  const links = (entities ?? []).filter((e) => e.type === "text_link" && e.url).sort((a, b) => b.offset - a.offset);
+  for (const link of links) {
+    const end = link.offset + link.length;
+    if (text.slice(link.offset, end) !== link.url) text = `${text.slice(0, end)} (${link.url})${text.slice(end)}`;
+  }
+  return text;
+}
+
+/** Says of a forwarded message whose it is, or its text would pass for the sender's own words. */
+function markForwarded(msg: InboundMessage): InboundMessage {
+  const origin = (msg.raw as { forward_origin?: MessageOrigin } | undefined)?.forward_origin;
+  if (!origin || !msg.text.trim()) return msg;
+  const from =
+    origin.type === "user" ? [origin.sender_user.first_name, origin.sender_user.last_name].filter(Boolean).join(" ")
+    : origin.type === "hidden_user" ? origin.sender_user_name
+    : origin.type === "chat" ? origin.sender_chat.title
+    : origin.chat.title;
+  msg.text = `[Forwarded from ${from || "someone else"}]\n${msg.text}`;
+  return msg;
+}
 
 /**
  * Buttons that answer with their own label. Callback data is limited to 64 bytes, about 21 Chinese characters, so a
@@ -64,15 +93,19 @@ function recordGroupMessage(msg: InboundMessage, text: string, media?: string[])
   });
 }
 
+/** `allowed` says whose presses of a reply's buttons count; without it, everyone's do. */
 export function registerHandlers(
   bot: Bot,
-  messageHandler: MessageHandler | undefined,
+  onMessage: MessageHandler | undefined,
   commandHandlers: Map<string, CommandHandler>,
   log: Logger,
   adapterCallbackHandlers?: Map<string, (ctx: Context) => Promise<void>>,
   getTriggerWords?: (chatId: string) => string[],
+  allowed?: (msg: InboundMessage) => boolean,
 ): void {
+  const messageHandler: MessageHandler | undefined = onMessage && ((msg) => onMessage(markForwarded(msg)));
   const mediaGroupBuffers: MediaBuffers = new Map();
+  const answered = new Set<string>();
   for (const [cmd, handler] of commandHandlers) {
     bot.command(cmd, (ctx) => {
       const msg = contextToInbound(ctx);
@@ -93,12 +126,14 @@ export function registerHandlers(
     if (!msg) return;
 
     if (msg.isGroup) {
-      recordGroupMessage(msg, ctx.message.text);
+      recordGroupMessage(msg, msg.text);
 
       const triggers = getTriggerWords?.(msg.chatId);
-      const result = checkGroupMention(ctx, msg, ctx.message.text, triggers);
-      if (result === null || (!result && !msg.replyAttachments?.length)) return;
-      msg.text = result;
+      const result = checkGroupMention(ctx, msg, msg.text, triggers);
+      if (result === null) return;
+      // The bot layer has a request of its own for a file that is replied to
+      msg.text = result || (msg.replyText && !msg.replyAttachments?.length ? REPLY_PROMPT : "");
+      if (!msg.text && !msg.replyAttachments?.length) return;
     }
 
     messageHandler(msg).catch((err: unknown) => {
@@ -111,7 +146,7 @@ export function registerHandlers(
     const msg = contextToInbound(ctx);
     if (!msg || !ctx.message) return;
 
-    const caption = ctx.message.caption ?? "";
+    const caption = msg.text;
     const mediaGroupId = ctx.message.media_group_id;
     let triggerText: string | null = caption;
 
@@ -167,45 +202,56 @@ export function registerHandlers(
     await answer();
 
     const orig = ctx.callbackQuery.message;
+    if (!orig) return;
     if (prefix === PICK_PREFIX) {
-      const keyboard = orig && "reply_markup" in orig ? orig.reply_markup?.inline_keyboard : undefined;
+      const keyboard = "reply_markup" in orig ? orig.reply_markup?.inline_keyboard : undefined;
       const picked = keyboard?.flat().find((b) => "callback_data" in b && b.callback_data === data);
       if (!picked) return;
       data = picked.text;
     }
 
-    const removeButtons = () => ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
-    try {
-      if (orig && "text" in orig && orig.text) {
-        // With its entities, or the reply would lose its formatting (code, links, bold)
-        await ctx.editMessageText(orig.text + `\n\n→ ${data}`, {
-          entities: orig.entities,
-          reply_markup: { inline_keyboard: [] },
-        }).catch(removeButtons); // a reply close to the length limit has no room for the choice
-      } else if (orig) {
-        // A rich message has no text to add the choice to
-        await removeButtons();
-      }
-    } catch {}
-
-    const chat = ctx.callbackQuery.message?.chat;
+    const { chat } = orig;
     const from = ctx.callbackQuery.from;
-    if (!chat) return;
-
     const msg: InboundMessage = {
       channelType: "telegram",
       chatId: String(chat.id),
       senderId: String(from.id),
       senderName: [from.first_name, from.last_name].filter(Boolean).join(" ") || "Unknown",
-      messageId: String(ctx.callbackQuery.message?.message_id ?? ""),
+      messageId: String(orig.message_id),
       text: data,
       isGroup: chat.type === "group" || chat.type === "supergroup",
       timestamp: Math.floor(Date.now() / 1000),
-      threadId: orig && "is_topic_message" in orig && orig.is_topic_message && orig.message_thread_id
+      threadId: "is_topic_message" in orig && orig.is_topic_message && orig.message_thread_id
         ? String(orig.message_thread_id)
         : undefined,
       raw: ctx.callbackQuery,
     };
+    // Everyone in a group sees the buttons; one who may not talk to the bot does not get to remove them either
+    if (allowed && !allowed(msg)) return;
+
+    // A double tap sends the press twice, before the buttons are gone
+    const key = `${msg.chatId}:${msg.messageId}`;
+    if (answered.has(key)) return;
+    answered.add(key);
+    if (answered.size > MAX_ANSWERED) answered.delete(answered.values().next().value!);
+
+    const removeButtons = () => ctx.editMessageReplyMarkup({ reply_markup: { inline_keyboard: [] } });
+    const showChoice = async () => {
+      if ("text" in orig && orig.text) {
+        // With its entities, or the reply would lose its formatting (code, links, bold)
+        await ctx.editMessageText(orig.text + `\n\n→ ${data}`, {
+          entities: orig.entities,
+          reply_markup: { inline_keyboard: [] },
+        }).catch(removeButtons); // a reply close to the length limit has no room for the choice
+      } else {
+        // A rich message has no text to add the choice to
+        await removeButtons();
+      }
+    };
+    // Not awaited, like the menus above: a rate-limited edit would hold up every chat of the bot
+    showChoice().catch((err: unknown) => {
+      log.debug({ error: err instanceof Error ? err.message : String(err) }, "Could not mark the pressed button");
+    });
 
     messageHandler(msg).catch((err: unknown) => {
       log.error({ error: err instanceof Error ? err.message : String(err) }, "Callback handler failed");
@@ -218,7 +264,7 @@ export function registerHandlers(
     if (!msg) return;
     let triggered = true;
 
-    const caption = ctx.message.caption ?? "";
+    const caption = msg.text;
 
     if (msg.isGroup) {
       const doc = ctx.message.document;
@@ -263,7 +309,7 @@ export function registerHandlers(
     const msg = contextToInbound(ctx);
     if (!msg) return;
 
-    const caption = ctx.message.caption ?? "";
+    const caption = msg.text;
 
     if (msg.isGroup) {
       const voice = ctx.message.voice;
@@ -297,7 +343,7 @@ export function registerHandlers(
     if (!msg) return;
     let triggered = true;
 
-    const caption = ctx.message.caption ?? "";
+    const caption = msg.text;
     const audio = ctx.message.audio;
     const fileName = audio.file_name ?? `audio_${audio.file_unique_id}.mp3`;
 
@@ -352,12 +398,15 @@ export function checkGroupMention(
 ): string | null {
   const botUsername = ctx.me?.username;
   const isReplyToBot = repliedMessage(ctx.message)?.from?.id === ctx.me?.id;
-  // Not @mybot2 when the bot is @mybot
-  const mention = new RegExp(`@${botUsername}(?!\\w)`, "gi");
-  const isMentioned = Boolean(botUsername) && mention.test(text);
+  // Not @mybot2 when the bot is @mybot, and not the "@mybot" inside a link's address
+  const mention = new RegExp(`(?<![\\w/=?&.:-])@${botUsername}(?!\\w)`, "gi");
+  // Judged by what the sender wrote: `text` also spells out where hidden links lead, and an address that happens
+  // to contain a trigger word is not the sender calling the bot
+  const written = ctx.message?.text ?? ctx.message?.caption ?? text;
+  const isMentioned = Boolean(botUsername) && written.search(mention) >= 0;
   const matchedTrigger = triggerWords?.some((word) => {
     const trimmed = word.trim();
-    return trimmed.length > 0 && text.toLowerCase().includes(trimmed.toLowerCase());
+    return trimmed.length > 0 && written.toLowerCase().includes(trimmed.toLowerCase());
   });
 
   if (!isMentioned && !isReplyToBot && !matchedTrigger) return null;
@@ -482,7 +531,7 @@ export function contextToInbound(ctx: Context): InboundMessage | null {
     senderId,
     senderName,
     messageId: String(msg.message_id),
-    text: msg.text ?? msg.caption ?? "",
+    text: msg.text !== undefined ? withLinks(msg.text, msg.entities) : withLinks(msg.caption ?? "", msg.caption_entities),
     isGroup: msg.chat.type === "group" || msg.chat.type === "supergroup",
     timestamp: msg.date,
     // Replies in any supergroup carry message_thread_id too; only a forum topic is a thread of its own

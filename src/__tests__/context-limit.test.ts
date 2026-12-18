@@ -85,3 +85,17 @@ describe("context limit", () => {
     expect(plain.channel.send.mock.calls[0][0].text).toBe("Done");
   });
 });
+
+describe("a conversation past its limit", () => {
+  const over = (engine: "claude" | "codex" | "agy"): any => ({
+    sessionId: "s", chatId: "c", channelType: "telegram", activeEngine: engine, createdAt: 0, lastActiveAt: 0, isActive: true, sessionNum: 1, turns: [],
+    usage: { contextTokens: 155_200, contextEngine: engine },
+  });
+
+  it("says what the engine does about it, since the limit is where that starts and not a wall", () => {
+    expect(formatContextUsage(sessionContextUsage(over("claude"), 150_000)!)).toBe("Context 155.2k / 150k · 103% · compacts before the next reply");
+    expect(formatContextUsage(sessionContextUsage(over("codex"), 150_000)!)).toBe("Context 155.2k / 150k · 103% · compacts before the next reply");
+    expect(formatContextUsage(sessionContextUsage(over("agy"), 150_000)!)).toBe("Context 155.2k / 150k · 103% · continues in a new conversation");
+    expect(sessionContextUsage({ ...over("claude"), usage: { contextTokens: 149_000, contextEngine: "claude" } }, 150_000)!.next).toBeUndefined();
+  });
+});

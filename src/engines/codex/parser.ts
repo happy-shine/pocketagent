@@ -1,8 +1,9 @@
 import type { EngineEvent } from "../types.js";
 
 const MAX_DETAIL_LENGTH = 500;
-// Codex CLI defaults project_doc_max_bytes to 32,768 (32 KiB) and truncates AGENTS.md past that budget.
-export const CODEX_MAX_PROJECT_DOC_BYTES = 65_536;
+// Codex cuts AGENTS.md off without a word past project_doc_max_bytes (65,536 by default), and the workspace's
+// AGENTS.md is the only place the system prompt reaches it from. Room for four times a usual prompt.
+export const CODEX_MAX_PROJECT_DOC_BYTES = 262_144;
 
 export interface CodexSpawnConfig {
   binary: string;
@@ -52,8 +53,9 @@ interface CodexItem {
 
 export function buildCodexSpawnArgs(config: CodexSpawnConfig): CodexSpawnCommand {
   const args = [
-    "--ask-for-approval",
-    config.approvalPolicy,
+    // `codex exec` does not take the top-level --ask-for-approval; the configuration key reaches it
+    "-c",
+    `approval_policy=${execApprovalPolicy(config.approvalPolicy)}`,
     "--sandbox",
     config.sandbox,
     "-c",
@@ -82,6 +84,11 @@ export function buildCodexSpawnArgs(config: CodexSpawnConfig): CodexSpawnCommand
 
   args.push(...config.extraArgs, "-");
   return { cmd: config.binary, args, stdin: config.prompt };
+}
+
+/** Codex no longer takes "untrusted" outside the app-server and quits over it; "on-request" is the nearest it has. */
+export function execApprovalPolicy(policy: CodexSpawnConfig["approvalPolicy"]): "on-request" | "never" {
+  return policy === "untrusted" ? "on-request" : policy;
 }
 
 export function parseCodexJsonLine(line: string): CodexJsonEvent | null {

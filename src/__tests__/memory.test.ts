@@ -81,19 +81,24 @@ describe("memory store", () => {
     expect(second.fingerprint).not.toBe(first.fingerprint);
   });
 
-  it("cuts the index at the line limit, then at the byte limit on a line break, and says so", () => {
+  it("cuts the index at the line limit, then at the byte limit on a line break, keeping the newest, and says so", () => {
     const many = Array.from({ length: MAX_INDEX_LINES + 50 }, (_, i) => `- [m${i}](m${i}.md) — hook`).join("\n");
     const byLines = truncateIndex(many);
     expect(byLines.truncated).toBe(true);
-    expect(byLines.text).toContain(`m${MAX_INDEX_LINES - 1}.md`);
-    expect(byLines.text).not.toContain(`m${MAX_INDEX_LINES}.md`);
+    // New memories are added at the end
+    expect(byLines.text).toContain(`m${MAX_INDEX_LINES + 49}.md`);
+    expect(byLines.text).toContain("(m50.md)");
+    expect(byLines.text).not.toContain("(m49.md)");
     expect(byLines.text).toContain("WARNING: MEMORY.md is 250 lines");
+    expect(byLines.text).toContain("the 50 oldest lines were left out");
 
     const wide = Array.from({ length: 100 }, (_, i) => `- line ${i} ${"x".repeat(400)}`).join("\n");
     const byBytes = truncateIndex(wide);
     expect(byBytes.truncated).toBe(true);
     const kept = byBytes.text.split("\n\n> WARNING")[0];
     expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(MAX_INDEX_BYTES);
+    expect(kept.startsWith("- line ")).toBe(true);
+    expect(kept).toContain("- line 99 ");
     expect(kept.endsWith("x")).toBe(true);
 
     expect(truncateIndex("- [a](a.md) — hook\n").truncated).toBe(false);
@@ -352,16 +357,16 @@ out({ type: "item.completed", item: { type: "agent_message", text: "ok" } });
 out({ type: "turn.completed" });
 `;
 
-  it("Codex: memories feature off, memory in the first prompt, a change passed to the resumed thread", async () => {
+  it("Codex: memories feature off, memory in the AGENTS.md it reads, a change passed to the resumed thread", async () => {
     const adapter = new CodexEngineAdapter(runtime("codex", fake("codex", FAKE_CODEX)), log);
     const session = makeSession({ chatId: "42", activeEngine: "codex" });
     try {
       await drain(adapter.sendMessage(session, "hello", "bot1"));
       const [first] = calls();
       expect(first.args.slice(0, first.args.indexOf("exec"))).toEqual(expect.arrayContaining(["--disable", "memories"]));
-      expect(first.prompt).toContain("<pocketagent-system>");
-      expect(first.prompt).toContain("## Long-term memory");
-      expect(first.prompt).not.toContain("[PocketAgent: memory update]");
+      // Codex loads the workspace's AGENTS.md when it starts the thread: the prompt does not repeat it
+      expect(first.prompt).toBe("hello");
+      expect(readFileSync(join(adapter.getWorkspaceDir("s1")!, "AGENTS.md"), "utf-8")).toContain("## Long-term memory");
 
       await drain(adapter.sendMessage(session, "again", "bot1"));
       expect(calls()[1].args).toEqual(expect.arrayContaining(["resume", "thread-1"]));
@@ -372,7 +377,7 @@ out({ type: "turn.completed" });
       await drain(adapter.sendMessage(session, "third", "bot1"));
       expect(calls()[2].prompt).toContain("dashboards live at grafana.internal");
       expect(calls()[2].prompt).toContain("https://grafana.internal:3000");
-      expect(calls()[2].args).toEqual(expect.arrayContaining(["-c", "project_doc_max_bytes=65536"]));
+      expect(calls()[2].args).toEqual(expect.arrayContaining(["-c", "project_doc_max_bytes=262144"]));
       const agentsMd = readFileSync(join(adapter.getWorkspaceDir("s1")!, "AGENTS.md"), "utf-8");
       expect(agentsMd).toContain("https://grafana.internal:3000");
       expect(agentsMd.indexOf("## Long-term memory")).toBeLessThan(agentsMd.indexOf("## File Transfer"));

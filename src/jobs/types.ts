@@ -41,10 +41,23 @@ export interface BackgroundJob {
   exitCode?: number;
   error?: string;
   // Set when the gateway is stopping the process, so its exit is not mistaken for a crash
-  stopReason?: "cancelled" | "timeout";
+  stopReason?: JobStopReason;
+  // Display name of whoever stopped it; `cancelledVia` says where from, since a chat user may have any name
   cancelledBy?: string;
+  cancelledVia?: JobCancelSource;
   callback?: JobCallbackState;
+  // Times the result could not be handed over yet ("pending"); it is given up after a few
+  callbackAttempts?: number;
+  // Time the job has spent running while the gateway watched, which is what its time limit counts: a laptop
+  // asleep overnight has not run the job for those hours
+  activeMs?: number;
 }
+
+/** "output-limit": the log grew past its size cap. Such a job ends as "failed". */
+export type JobStopReason = "cancelled" | "timeout" | "output-limit";
+
+/** Where a stop came from: a chat command or button, the agent's CLI, or the local dashboard. */
+export type JobCancelSource = "chat" | "agent" | "dashboard";
 
 export type JobInput = Pick<
   BackgroundJob,

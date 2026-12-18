@@ -21,6 +21,16 @@ export interface GroupContextInput {
 const isNumeric = (id: string) => /^\d+$/.test(id);
 
 /**
+ * Where the context cursor goes after a turn: to the message that started it, unless that one is older than the
+ * cursor. A button press carries the id of the message its button sits on, and a cursor moved back to it would
+ * make the next turn repeat everything said since as new.
+ */
+export function laterMessageId(cursor: string | undefined, triggerId: string): string {
+  if (cursor && isNumeric(cursor) && isNumeric(triggerId) && BigInt(triggerId) < BigInt(cursor)) return cursor;
+  return triggerId;
+}
+
+/**
  * Chat messages to put before a turn's prompt: the recent ones on a session's first turn (or after a gap larger
  * than the history window), otherwise those since the previous turn. Empty when nobody but the bot spoke.
  */

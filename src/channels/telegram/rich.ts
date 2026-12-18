@@ -11,7 +11,7 @@ const MAX_COLUMNS = 20;
 const PLAIN_LIMIT = 4096;
 
 const TABLE_RULE_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
-const FENCE_RE = /^\s*```([\w+#.-]*)\s*$/;
+const FENCE_RE = /^(\s*)```([\w+#.-]*)\s*$/;
 const DETAILS_RE = /<details(\s+open)?\s*>\s*(?:<summary>([\s\S]*?)<\/summary>)?([\s\S]*?)<\/details>/i;
 // A known tag that came out as text because it did not pair up within its paragraph
 const STRAY_TAG_RE = /&lt;\/?(?:b|strong|i|em|u|ins|s|strike|del|code|pre|blockquote|tg-spoiler|details|summary|a href)\b[^&]*&gt;/i;
@@ -49,17 +49,13 @@ export function needsRich(markdown: string): boolean {
   return markdown.length > PLAIN_LIMIT || DETAILS_RE.test(text) || lines.some((_, i) => isTableStart(lines, i));
 }
 
-/** In a reply written as HTML, "&lt;" is a "<"; in a Markdown one it is what it says. */
-const isHtml = (text: string) => /<(?:b|strong|i|em|u|s|code|pre|a|blockquote|tg-spoiler)(?:\s[^<>]*)?>/i.test(text.replace(/```[\s\S]*?(?:```|$)|`[^`\n]+`/g, ""));
-
-function inline(text: string, html: boolean): string {
-  const out = markdownToTelegramHtml(text.replace(/<br\s*\/?>/gi, "\n")).replace(/\n+$/, "").replace(/\n/g, "<br>");
-  return html ? out.replace(/&amp;(amp|lt|gt|quot|#\d+);/g, "&$1;") : out;
+function inline(text: string): string {
+  return markdownToTelegramHtml(text.replace(/<br\s*\/?>/gi, "\n")).replace(/\n+$/, "").replace(/\n/g, "<br>");
 }
 
 const escape = (text: string) => text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-function table(lines: string[], start: number, html: boolean): { html: string; end: number } | null {
+function table(lines: string[], start: number): { html: string; end: number } | null {
   const head = cells(lines[start]);
   const align = cells(lines[start + 1]).map((c) => (/^:.*:$/.test(c) ? "center" : c.endsWith(":") ? "right" : undefined));
   let end = start + 2;
@@ -69,7 +65,7 @@ function table(lines: string[], start: number, html: boolean): { html: string; e
   if (width > MAX_COLUMNS) return null;
   const row = (list: string[], tag: string) => {
     const tds = Array.from({ length: width }, (_, i) =>
-      `<${tag}${align[i] ? ` align="${align[i]}"` : ""}>${inline(list[i] ?? "", html)}</${tag}>`);
+      `<${tag}${align[i] ? ` align="${align[i]}"` : ""}>${inline(list[i] ?? "")}</${tag}>`);
     return `<tr>${tds.join("")}</tr>`;
   };
   return { html: `<table bordered striped>${row(head, "th")}${rows.map((r) => row(r, "td")).join("")}</table>`, end };
@@ -77,7 +73,16 @@ function table(lines: string[], start: number, html: boolean): { html: string; e
 
 const ITEM_RE = /^(\s*)([-*+]|\d{1,4}[.)])\s+(.*)$/;
 
-function list(lines: string[], start: number, html: boolean): { html: string; end: number } {
+/** A fenced code block from its opening line on, without the indentation it has as part of a list item. */
+function codeBlock(lines: string[], start: number): { html: string; end: number } {
+  const [, indent, language] = FENCE_RE.exec(lines[start])!;
+  let end = start + 1;
+  while (end < lines.length && !/^\s*```\s*$/.test(lines[end])) end++;
+  const body = escape(lines.slice(start + 1, end).map((l) => l.replace(new RegExp(`^\\s{0,${indent.length}}`), "")).join("\n"));
+  return { html: language ? `<pre><code class="language-${language}">${body}</code></pre>` : `<pre>${body}</pre>`, end: end + 1 };
+}
+
+function list(lines: string[], start: number): { html: string; end: number } {
   const first = ITEM_RE.exec(lines[start])!;
   const indent = first[1].length;
   const ordered = /\d/.test(first[2]);
@@ -86,15 +91,20 @@ function list(lines: string[], start: number, html: boolean): { html: string; en
   while (i < lines.length) {
     const m = ITEM_RE.exec(lines[i]);
     if (m && m[1].length > indent && items.length > 0) {
-      const nested = list(lines, i, html);
+      const nested = list(lines, i);
       items[items.length - 1] += nested.html;
       i = nested.end;
     } else if (m && m[1].length >= indent && /\d/.test(m[2]) === ordered) {
       const task = /^\[([ xX])\]\s+(.*)$/.exec(m[3]);
-      items.push(task ? `<input type="checkbox"${task[1] === " " ? "" : " checked"}>${inline(task[2], html)}` : inline(m[3], html));
+      items.push(task ? `<input type="checkbox"${task[1] === " " ? "" : " checked"}>${inline(task[2])}` : inline(m[3]));
       i++;
+    } else if (!m && /^\s{2,}/.test(lines[i]) && FENCE_RE.test(lines[i]) && items.length > 0) {
+      // Code that belongs to the item; read as its text, the fence would show and Markdown apply inside
+      const code = codeBlock(lines, i);
+      items[items.length - 1] += code.html;
+      i = code.end;
     } else if (!m && lines[i].trim() && /^\s{2,}/.test(lines[i]) && items.length > 0) {
-      items[items.length - 1] += `<br>${inline(lines[i].trim(), html)}`;
+      items[items.length - 1] += `<br>${inline(lines[i].trim())}`;
       i++;
     } else break;
   }
@@ -103,24 +113,21 @@ function list(lines: string[], start: number, html: boolean): { html: string; en
   return { html: `<${tag}${from !== 1 ? ` start="${from}"` : ""}>${items.map((t) => `<li>${t}</li>`).join("")}</${tag}>`, end: i };
 }
 
-function blocks(text: string, html: boolean): string | null {
+function blocks(text: string): string | null {
   const lines = text.split("\n");
   const out: string[] = [];
   let para: string[] = [];
   const flush = () => {
-    if (para.length) out.push(`<p>${inline(para.join("\n"), html)}</p>`);
+    if (para.length) out.push(`<p>${inline(para.join("\n"))}</p>`);
     para = [];
   };
   for (let i = 0; i < lines.length;) {
     const line = lines[i];
-    const fence = FENCE_RE.exec(line);
-    if (fence) {
+    if (FENCE_RE.test(line)) {
       flush();
-      let end = i + 1;
-      while (end < lines.length && !/^\s*```\s*$/.test(lines[end])) end++;
-      const body = escape(lines.slice(i + 1, end).join("\n"));
-      out.push(fence[1] ? `<pre><code class="language-${fence[1]}">${body}</code></pre>` : `<pre>${body}</pre>`);
-      i = end + 1;
+      const code = codeBlock(lines, i);
+      out.push(code.html);
+      i = code.end;
       continue;
     }
     // A fence that shares its line with other text
@@ -140,7 +147,7 @@ function blocks(text: string, html: boolean): string | null {
     }
     if (isTableStart(lines, i)) {
       flush();
-      const t = table(lines, i, html);
+      const t = table(lines, i);
       if (!t) return null;
       out.push(t.html);
       i = t.end;
@@ -150,7 +157,7 @@ function blocks(text: string, html: boolean): string | null {
     if (heading) {
       flush();
       const size = Math.min(6, heading[1].length + 1);
-      out.push(`<h${size}>${inline(heading[2].replace(/\s+#+\s*$/, ""), html)}</h${size}>`);
+      out.push(`<h${size}>${inline(heading[2].replace(/\s+#+\s*$/, ""))}</h${size}>`);
       i++;
       continue;
     }
@@ -164,12 +171,12 @@ function blocks(text: string, html: boolean): string | null {
       flush();
       const quote: string[] = [];
       for (; i < lines.length && /^\s*>/.test(lines[i]); i++) quote.push(lines[i].replace(/^\s*> ?/, ""));
-      out.push(`<blockquote>${inline(quote.join("\n"), html)}</blockquote>`);
+      out.push(`<blockquote>${inline(quote.join("\n"))}</blockquote>`);
       continue;
     }
     if (ITEM_RE.test(line)) {
       flush();
-      const l = list(lines, i, html);
+      const l = list(lines, i);
       out.push(l.html);
       i = l.end;
       continue;
@@ -189,16 +196,15 @@ function blocks(text: string, html: boolean): string | null {
 export function toRichHtml(text: string): string | null {
   const { text: bareText, restore } = putCodeAside(text);
   let rest = bareText;
-  const asHtml = isHtml(text);
   let html = "";
   for (let m = DETAILS_RE.exec(rest); m; m = DETAILS_RE.exec(rest)) {
-    const before = blocks(restore(rest.slice(0, m.index)), asHtml);
-    const body = blocks(restore(m[3]), asHtml);
+    const before = blocks(restore(rest.slice(0, m.index)));
+    const body = blocks(restore(m[3]));
     if (before === null || body === null) return null;
-    html += `${before}<details${m[1] ? " open" : ""}><summary>${inline(m[2]?.trim() || "…", asHtml)}</summary>${body || "<p>…</p>"}</details>`;
+    html += `${before}<details${m[1] ? " open" : ""}><summary>${inline(m[2]?.trim() || "…")}</summary>${body || "<p>…</p>"}</details>`;
     rest = rest.slice(m.index + m[0].length);
   }
-  const tail = blocks(restore(rest), asHtml);
+  const tail = blocks(restore(rest));
   if (tail === null) return null;
   html += tail;
   const count = html.match(/<(?:p|h[1-6]|pre|hr|blockquote|ul|ol|li|table|details)\b/g)?.length ?? 0;
@@ -214,8 +220,9 @@ const bare = (s: string) => s.replace(/<br\s*\/?>/gi, " ").replace(/<\/?(?:b|str
 /** The same content for a normal message: tables as aligned text, foldable sections as foldable quotes. */
 export function richToPlainMarkup(text: string): string {
   const { text: bareText, restore } = putCodeAside(text);
-  const decode = isHtml(text) ? stripHtml : (s: string) => s;
-  const cellsOf = (line: string) => cells(line).map((c) => decode(bare(c)));
+  // A cell goes into a code block, where "&lt;" would show as written; in the cell's own code it is meant so
+  const plain = (cell: string) => cell.split(/(`[^`]+`)/).map((part, i) => (i % 2 ? part.slice(1, -1) : stripHtml(bare(part)))).join("");
+  const cellsOf = (line: string) => cells(line).map(plain);
   const folded = bareText.replace(new RegExp(DETAILS_RE.source, "gi"), (_, _open, summary, body: string) =>
     // A quote cannot hold another one
     `<b>${bare(summary?.trim() || "…")}</b>\n<blockquote expandable>${body.trim().replace(/^\s*> ?/gm, "").replace(/<\/?blockquote[^>]*>/gi, "").replace(/^([ \t]*)[*+-][ \t]+/gm, "$1• ")}</blockquote>`);

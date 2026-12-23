@@ -1,8 +1,9 @@
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import pino from "pino";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { codexThreadCreatedAt } from "../engines/codex/rollout.js";
 import { CodexEngineAdapter } from "../engines/codex/adapter.js";
 import { appServerExtraArgs, codexConfigFingerprint } from "../engines/codex/app-server.js";
 import type { EngineEvent, EngineRuntimeConfig } from "../engines/types.js";
@@ -17,7 +18,23 @@ const mode = fs.readFileSync(process.env.FAKE_LOG + ".mode", "utf-8");
 const args = process.argv.slice(2);
 const server = args[0] === "app-server";
 log({ start: server ? "app-server" : "exec", args });
-if (!server) {
+const archived = (id) => "session " + id + " is archived. Run \`codex unarchive " + id + "\` to unarchive it first.";
+if (args[0] === "unarchive") {
+  fs.writeFileSync(process.env.FAKE_LOG + ".restored", args[1]);
+} else if (!server && mode.startsWith("archived")) {
+  process.stdin.resume().on("end", () => {
+    const id = args[args.indexOf("resume") + 1];
+    if (fs.existsSync(process.env.FAKE_LOG + ".restored") && mode !== "archived-again") {
+      out({ type: "thread.started", thread_id: id });
+      out({ type: "item.completed", item: { type: "agent_message", text: "restored" } });
+      return out({ type: "turn.completed" });
+    }
+    if (mode === "archived-midturn") out({ type: "turn.started" });
+    if (mode === "archived-stderr") console.error("Error: " + archived(id));
+    else out({ type: "turn.failed", error: { message: archived(id) } });
+    process.exitCode = 1;
+  });
+} else if (!server) {
   process.stdin.resume().on("end", () => {
     out({ type: "thread.started", thread_id: "exec-thread" });
     out({ type: "item.completed", item: { type: "agent_message", text: "from exec" } });
@@ -27,7 +44,7 @@ if (!server) {
   console.error("error: unrecognized subcommand 'app-server'");
   process.exit(2);
 } else {
-  let thread, turn = 0;
+  let thread, turn = 0, restored = false;
   const note = (method, params) => out({ method, params: { threadId: thread, turnId: "turn-" + turn, ...params } });
   const done = (status, error = null) => note("turn/completed", { turn: { id: "turn-" + turn, status, error } });
   const say = (text) => note("item/completed", { item: { type: "agentMessage", id: "m", text } });
@@ -37,6 +54,13 @@ if (!server) {
     if (!method) { say("approval " + result.decision); return done("completed"); }
     if (id === undefined) return;
     if (method === "thread/resume" && params.threadId === "gone") return out({ id, error: { message: "no rollout found for thread id gone" } });
+    if (method === "thread/resume" && (mode.startsWith("archived") || fs.existsSync(process.env.FAKE_LOG + ".moved")) && !restored)
+      return out({ id, error: { message: archived(mode === "archived-other" ? "other" : params.threadId) } });
+    if (method === "thread/unarchive") {
+      if (mode === "archived-missing") return out({ id, error: { message: "thread not found" } });
+      if (mode === "archived-denied") return out({ id, error: { message: "permission denied" } });
+      restored = mode !== "archived-again";
+    }
     if (method === "thread/start") thread = "thread-new";
     if (method === "thread/resume") thread = params.threadId;
     if (method === "turn/start") turn++;
@@ -136,6 +160,65 @@ describe.skipIf(process.platform === "win32")("Codex app-server", () => {
     writeFileSync(join(dir, "auth.json"), "{}");
     await send("four");
     expect(starts()).toHaveLength(4);
+  });
+
+  const archivedId = "01900000-1234-7000-8000-0123456789ab";
+  function archived(mode: string, exec = false) {
+    session.codexSessionId = archivedId;
+    writeFileSync(join(dir, "log.mode"), mode);
+    if (exec) adapter.updateConfig({ codex: { sandbox: "read-only", approvalPolicy: "never", appServer: false } });
+  }
+
+  it("unarchives an archived thread before submitting the message once", async () => {
+    archived("archived");
+    const events = await send("hello");
+    expect(events.at(-1)).toEqual({ type: "result", isError: false });
+    expect(events.some(e => e.type === "error")).toBe(false);
+    expect(logged().filter(l => /^(thread|turn)\//.test(l.method)).map(l => l.method)).toEqual([
+      "thread/resume", "thread/unarchive", "thread/resume", "turn/start",
+    ]);
+    expect(last("thread/unarchive")).toEqual({ threadId: archivedId });
+    expect(last("turn/start").threadId).toBe(archivedId);
+    expect(session.codexSessionId).toBe(archivedId);
+  });
+
+  it("reconnects when Desktop archived the loaded session between messages", async () => {
+    session.codexSessionId = archivedId;
+    const d = codexThreadCreatedAt(archivedId)!;
+    const folder = join(dir, "sessions", String(d.getFullYear()), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0"));
+    mkdirSync(folder, { recursive: true });
+    const file = join(folder, "rollout-test-" + archivedId + ".jsonl");
+    writeFileSync(file, "");
+    await send("first");
+    renameSync(file, join(dir, "log.moved"));
+    expect((await send("second")).at(-1)).toEqual({ type: "result", isError: false });
+    expect(starts()).toEqual(["app-server", "app-server"]);
+    expect(last("thread/unarchive")).toEqual({ threadId: archivedId });
+    expect(logged().filter(l => l.method === "turn/start").map(l => l.params.input[0].text)).toEqual(["first", "second"]);
+  });
+
+  it.each(["archived-denied", "archived-missing", "archived-again", "archived-other"])("keeps the original thread on %s", async mode => {
+    archived(mode);
+    const events = await send("hello");
+    expect(events.at(-1)).toMatchObject({ isError: true, result: expect.stringContaining(mode === "archived-denied" ? "permission denied" : mode === "archived-missing" ? "thread not found" : "archived") });
+    expect(logged().filter(l => l.method === "thread/unarchive")).toHaveLength(mode === "archived-other" ? 0 : 1);
+    expect(last("turn/start")).toBeUndefined();
+    expect(session.codexSessionId).toBe(archivedId);
+  });
+
+  it.each(["archived-json", "archived-stderr"])("recovers from %s in exec", async mode => {
+    archived(mode, true);
+    const events = await send("hello");
+    expect(events.filter(e => e.type === "error" || e.type === "result")).toEqual([{ type: "result", isError: false }]);
+    expect(logged().map(l => l.args)).toEqual([expect.arrayContaining(["resume", archivedId]), ["unarchive", archivedId], expect.arrayContaining(["resume", archivedId])]);
+    expect(session.codexSessionId).toBe(archivedId);
+  });
+
+  it.each(["archived-again", "archived-midturn"])("does not replay exec work on %s", async mode => {
+    archived(mode, true);
+    expect((await send("hello")).at(-1)).toMatchObject({ isError: true, result: expect.stringContaining("archived") });
+    expect(logged()).toHaveLength(mode === "archived-again" ? 3 : 1);
+    expect(session.codexSessionId).toBe(archivedId);
   });
 
   it("starts a new thread when the old one is gone", async () => {

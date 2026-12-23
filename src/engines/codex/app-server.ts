@@ -30,6 +30,14 @@ interface WaitingSteer {
   refuse: (reason: string) => void;
 }
 
+// Only act on a resume refusal for this exact thread, never an id suggested by error text.
+export function isArchivedSession(message: string, id: string): boolean {
+  const match = /\b(?:session|thread) ([a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}) is archived\b/i.exec(message);
+  return match?.[1] === id;
+}
+
+export class CodexArchiveError extends Error {}
+
 export class CodexAppServer {
   /** The thread this process has loaded */
   threadId?: string;
@@ -72,7 +80,20 @@ export class CodexAppServer {
     );
     if (typeof config.model === "string") this.defaults.model = config.model;
     if (typeof config.model_reasoning_effort === "string") this.defaults.effort = config.model_reasoning_effort;
-    await this.request("thread/resume", { threadId: id, ...params, excludeTurns: true }, STARTUP_TIMEOUT_MS);
+    const resume = () => this.request("thread/resume", { threadId: id, ...params, excludeTurns: true }, STARTUP_TIMEOUT_MS);
+    try {
+      await resume();
+    } catch (err) {
+      if (!(err instanceof Error) || !isArchivedSession(err.message, id)) throw err;
+      // No turn has been submitted yet. Keep the same process and any queued steers.
+      try {
+        await this.request("thread/unarchive", { threadId: id }, STARTUP_TIMEOUT_MS);
+        await resume();
+      } catch (cause) {
+        // Even "thread not found" here must not silently discard the archived conversation.
+        throw new CodexArchiveError(cause instanceof Error ? cause.message : String(cause), { cause });
+      }
+    }
     this.threadId = id;
   }
 

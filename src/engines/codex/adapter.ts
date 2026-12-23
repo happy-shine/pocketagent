@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Logger } from "pino";
 import type { Session } from "../../sessions/types.js";
@@ -18,6 +18,8 @@ import {
   appServerExtraArgs,
   buildAppServerArgs,
   CodexAppServer,
+  CodexArchiveError,
+  isArchivedSession,
   codexConfigFingerprint,
   toExecEvent,
 } from "./app-server.js";
@@ -270,7 +272,12 @@ export class CodexEngineAdapter implements EngineAdapter {
     const settings = JSON.stringify([binary, args, codex, model, effort, ep.rules, codexConfigFingerprint()]);
 
     let server = ep.server;
-    if (server && (server.closed || server.settings !== settings || server.threadId !== session.codexSessionId)) {
+    // Desktop can move the rollout into archived_sessions without notifying this process.
+    // Reconnect instead of writing the next message to a stale thread handle.
+    const path = server?.threadId && this.rollouts.get(server.threadId);
+    if (server && (server.closed || server.settings !== settings || server.threadId !== session.codexSessionId
+      || (path && !existsSync(path)))) {
+      if (path && server.threadId) this.rollouts.delete(server.threadId);
       server.stop();
       server = ep.server = undefined;
     }
@@ -328,7 +335,7 @@ export class CodexEngineAdapter implements EngineAdapter {
           return "ok";
         }
         const message = err instanceof Error ? err.message : String(err);
-        if (resumed && RESUME_FAILED_RE.test(message)) return "resume_failed";
+        if (resumed && !(err instanceof CodexArchiveError) && RESUME_FAILED_RE.test(message)) return "resume_failed";
         yield* fail(message);
         return "ok";
       }
@@ -417,8 +424,30 @@ export class CodexEngineAdapter implements EngineAdapter {
     return "ok";
   }
 
+  private async unarchiveExec(turn: CodexTurn, id: string): Promise<string | undefined> {
+    const { ep, session } = turn;
+    const proc = spawn(this.config.binary, ["unarchive", id], {
+      stdio: ["ignore", "ignore", "pipe"],
+      cwd: ep.workspaceDir,
+      env: engineEnv({ POCKETAGENT_SESSION_ID: session.sessionId }),
+    });
+    ep.process = proc;
+    handleProcessErrors(proc, this.log, session.sessionId);
+    this.track(proc);
+    const stderr = collectStderr(proc);
+    const timer = setTimeout(() => terminate(proc), 60_000);
+    try {
+      return await new Promise<string | undefined>((resolve) => {
+        proc.once("error", err => resolve(err.message));
+        proc.once("exit", code => resolve(code === 0 ? undefined : stderr() || `exit ${proc.signalCode ?? code}`));
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /** Runs the turn in a `codex exec` process of its own. */
-  private async *execTurn(turn: CodexTurn): AsyncGenerator<EngineEvent, TurnOutcome> {
+  private async *execTurn(turn: CodexTurn, canRestore = true): AsyncGenerator<EngineEvent, TurnOutcome> {
     const { session, ep, model, effort } = turn;
     const extraArgs = [...turn.extraArgs];
     if (model) extraArgs.push("--model", model);
@@ -482,7 +511,9 @@ export class CodexEngineAdapter implements EngineAdapter {
     const reader = new LineReader(proc.stdout);
     proc.once("exit", () => setTimeout(() => reader.end(), 1000).unref());
     const lines = reader.lines();
-    const resumed = Boolean(session.codexSessionId);
+    const resumed = session.codexSessionId;
+    let started = false;
+    let archived = false;
     let answered = false;
     let resumeError = false;
     const blocks = new TextBlocks();
@@ -493,6 +524,7 @@ export class CodexEngineAdapter implements EngineAdapter {
     for await (const line of lines) {
       const jsonEvent = parseCodexJsonLine(line);
       if (!jsonEvent) continue;
+      if (jsonEvent.type === "turn.started" || jsonEvent.type === "turn.completed" || (typeof jsonEvent.type === "string" && jsonEvent.type.startsWith("item."))) started = true;
       if (jsonEvent.type === "turn.completed") {
         recordTurnOutput(session, jsonEvent.usage);
         // Whatever Codex reported on the way, the turn got through
@@ -511,7 +543,11 @@ export class CodexEngineAdapter implements EngineAdapter {
             continue;
           }
           lastError = ev.message;
-          if (resumed && !answered && RESUME_FAILED_RE.test(ev.message)) {
+          if (resumed && canRestore && !started && isArchivedSession(ev.message, resumed)) {
+            archived = true;
+            continue;
+          }
+          if (resumed && canRestore && !answered && RESUME_FAILED_RE.test(ev.message)) {
             resumeError = true;
             continue;
           }
@@ -538,7 +574,24 @@ export class CodexEngineAdapter implements EngineAdapter {
       }
     }
     const code = await closed;
-    if (resumed && !answered && !this.interrupted.has(session.sessionId)
+    // Retry only a rejected resume. Once work started, replaying a prompt could repeat side effects.
+    const active = () => this.processes.get(session.sessionId) === ep && session.codexSessionId === resumed;
+    if (resumed && canRestore && !started && active() && !this.interrupted.has(session.sessionId)
+      && (archived || (code !== 0 && isArchivedSession(stderr(), resumed)))) {
+      const failure = await this.unarchiveExec(turn, resumed);
+      if (this.interrupted.delete(session.sessionId) || !active()) {
+        yield { type: "result", result: "(Interrupted)", isError: false };
+      } else if (failure) {
+        const message = `Codex could not unarchive session ${resumed}: ${failure}`;
+        yield { type: "error", message };
+        yield { type: "result", result: message, isError: true };
+      } else {
+        // Reuse the prepared prompt, including memory updates already marked as seen.
+        yield* this.execTurn(turn, false);
+      }
+      return "ok";
+    }
+    if (resumed && canRestore && !answered && !this.interrupted.has(session.sessionId)
       && (resumeError || (code !== 0 && RESUME_FAILED_RE.test(stderr())))) {
       return "resume_failed";
     }
